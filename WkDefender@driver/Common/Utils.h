@@ -58,15 +58,8 @@ CoDowncaseUnicodeString(
     _In_ PCUNICODE_STRING Src
     );
 
-//
-// 路径归一化函数
-//
-_IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS
-CoNormalizeDosPath(
-    _In_     PCUNICODE_STRING  RawPath,
-    _Outptr_ PUNICODE_STRING* NormalizedPath
-    );
+// 2026-09-23 迁移：CoNormalizeDosPath 声明已移入 Include\FileUtils.h
+//（自 Common\Utils.c 迁往 Common\FileUtils.c，见 FileUtils.c 路径归一化段）。
 
 //
 // UNICODE_STRING 工具（适配通用 hash set）
@@ -93,11 +86,52 @@ WkdValidateSignature(
     _In_ PUNICODE_STRING FilePath
     );
 
-_IRQL_requires_(PASSIVE_LEVEL)
+//
+// 熵计算（统一核心，2026-09 收敛全驱动 4 套独立实现）：
+//   - CoCalculateEntropy     字节缓冲 → 熵×1000（0~8000）
+//   - CoCalculateEntropyFromFrequency 频次数组 → 熵×1000（Npm 等自统计场景）
+//   - CoEntropyX1000ToX100 / ToPercent / ToQ16 / ToX1024  尺度转换器
+// 算法：定点 log2 查表（×4096）+ 超界移位插值，短输入零量化失真、
+//       长输入误差 <0.05%；输出统一 ×1000，各域旧尺度经转换器适配。
+// IRQL：DISPATCH_LEVEL（纯内存 + 只读 .rdata 表，无锁无分配）。
+//
+_IRQL_requires_max_(DISPATCH_LEVEL)
 ULONG
-WkdCalculateEntropy(
-    _In_ PVOID Buffer,
-    _In_ ULONG Size
+CoCalculateEntropy(
+    _In_reads_bytes_(BufferSize) const PVOID Buffer,
+    _In_ SIZE_T BufferSize,
+    _In_ ULONG SymbolScope        /* 256=全符号；128=仅统计 <128（ASCII/WCHAR） */
+    );
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+ULONG
+CoCalculateEntropyFromFrequency(
+    _In_reads_(256) const ULONG* Frequency,
+    _In_ ULONG Total
+    );
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+ULONG
+CoEntropyX1000ToX100(
+    _In_ ULONG EntropyX1000
+    );
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+ULONG
+WkdEntropyX1000ToPercent(
+    _In_ ULONG EntropyX1000
+    );
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+ULONG
+WkdEntropyX1000ToQ16(
+    _In_ ULONG EntropyX1000
+    );
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+ULONG
+WkdEntropyX1000ToX1024(
+    _In_ ULONG EntropyX1000
     );
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -289,13 +323,9 @@ WkdExclusiveToShared(
     WkdAcquirePushLockShared(Lock);
 }
 
-// 从路径中提取 basename（最后一个分隔符之后，零拷贝）
-_IRQL_requires_max_(APC_LEVEL)
-NTSTATUS
-CoGetBasenameFromPath(
-    _In_ PCUNICODE_STRING Path,
-    _Out_ PUNICODE_STRING FileName
-    );
+/* basename 提取（CoGetBasenameFromPath）已于 2026-09-23 迁移至
+ * Common\FileUtils.c（声明同步迁 Include\FileUtils.h——文件路径
+ * 三件套 basename/dirname/extension 与文件身份查询家族同域收编）。 */
 
 FORCEINLINE
 BOOLEAN

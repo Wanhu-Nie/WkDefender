@@ -412,7 +412,7 @@ typedef struct _WKD_MESSAGE_BODY_PROCESS_EXIT {
 /*  Body = [固定头 WKD_MESSAGE_BODY_FILE_EVENT]      */
 /*         [FilePath 字符串数据] ← Buffer 指向此处  */
 /*                                                  */
-/*  对齐 FBE_OPERATION_TYPE 数值：                  */
+/*  对齐 WKD_FS_OPERATION_TYPE 数值：                  */
 /*    Write=0 / Rename=1 / Delete=2 / Truncate=3    */
 /*   HardLink/Attribute 为 PreSetInfo 迁移新增       */
 /*   （T1003.003 硬链接 / T1070.006·T1564.001 属性）。 */

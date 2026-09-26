@@ -245,7 +245,7 @@ HspIsSensitiveProcessName(
         return FALSE;
     }
 
-    for (i = 0; i < RTL_NUMBER_OF(sensitiveNames); i++) {
+    for (i = 0; i < ARRAYSIZE(sensitiveNames); i++) {
         UNICODE_STRING compareUS;
         RtlInitUnicodeString(&compareUS, sensitiveNames[i]);
 
@@ -391,7 +391,7 @@ HspGetHandleType(
         if (objInfo->TypeName.Buffer != NULL) {
             ULONG i;
 
-            for (i = 0; i < RTL_NUMBER_OF(typeMap); i++) {
+            for (i = 0; i < ARRAYSIZE(typeMap); i++) {
                 UNICODE_STRING compareUS;
                 compareUS.Buffer = (PWCH)typeMap[i].Name;
                 compareUS.Length = typeMap[i].Length;
@@ -1029,6 +1029,7 @@ HsIsSensitiveProcess(
 /**************************************************/
 
 /* WKD_PROCESS + WKD_BEHAVIOR_HANDLE_*（创建时快照映射用） */
+#include "../Common/Utils.h"   /* WkdAcquirePushLock* 推锁封装 */
 #include "ProcessMonitor.h"
 
 //
@@ -1085,7 +1086,7 @@ HspAllocateHandleEntry(
     PHS_CACHED_HANDLE entry;
 
     entry = (PHS_CACHED_HANDLE)ExAllocateFromNPagedLookasideList(
-        &Tracker->HandleEntryLookaside);
+        &Tracker->HandleLookaside);
     if (entry != NULL) {
         RtlZeroMemory(entry, sizeof(HS_CACHED_HANDLE));
         InitializeListHead(&entry->ListEntry);
@@ -1101,7 +1102,7 @@ HspFreeHandleEntry(
     _In_ PHS_CACHED_HANDLE Entry
     )
 {
-    ExFreeToNPagedLookasideList(&Tracker->HandleEntryLookaside, Entry);
+    ExFreeToNPagedLookasideList(&Tracker->HandleLookaside, Entry);
 }
 
 /*++
@@ -1184,23 +1185,19 @@ HspFreeAllHandleEntries(
 {
     PLIST_ENTRY entry;
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Handles->Lock);
+    WkdAcquirePushLockExclusive(&Handles->Lock);
 
     while (!IsListEmpty(&Handles->HandleList)) {
         entry = RemoveHeadList(&Handles->HandleList);
 
-        ExReleasePushLockExclusive(&Handles->Lock);
-        KeLeaveCriticalRegion();
+        WkdReleasePushLockExclusive(&Handles->Lock);
 
         HspFreeHandleEntry(Tracker, CONTAINING_RECORD(entry, HS_CACHED_HANDLE, ListEntry));
 
-        KeEnterCriticalRegion();
-        ExAcquirePushLockExclusive(&Handles->Lock);
+        WkdAcquirePushLockExclusive(&Handles->Lock);
     }
 
-    ExReleasePushLockExclusive(&Handles->Lock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Handles->Lock);
 }
 
 /*++
@@ -1399,12 +1396,10 @@ HspEnumerateProcessHandles(
         }
 
         /* 插入链表 */
-        KeEnterCriticalRegion();
-        ExAcquirePushLockExclusive(&Handles->Lock);
+        WkdAcquirePushLockExclusive(&Handles->Lock);
         InsertTailList(&Handles->HandleList, &cached->ListEntry);
         InterlockedIncrement(&Handles->HandleCount);
-        ExReleasePushLockExclusive(&Handles->Lock);
-        KeLeaveCriticalRegion();
+        WkdReleasePushLockExclusive(&Handles->Lock);
     }
 
     /* 聚合怀疑（L2252-2268） */
@@ -1458,8 +1453,7 @@ HspInsertProcessHandles(
     Handles->HashBucket = hash;
     InitializeListHead(&evictedList);
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Tracker->HashBuckets[hash].Lock);
+    WkdAcquirePushLockExclusive(&Tracker->HashBuckets[hash].Lock);
 
     if (!Handles->InHashTable) {
         /* 淘汰同 PID 旧快照（防 NPAGED 池泄漏 + 桶遍历退化 O(n)，L1879-1901） */
@@ -1486,16 +1480,13 @@ HspInsertProcessHandles(
         Handles->InHashTable = TRUE;
         InterlockedIncrement(&Handles->RefCount);   /* hash 表引用 */
 
-        ExReleasePushLockExclusive(&Tracker->HashBuckets[hash].Lock);
-        KeLeaveCriticalRegion();
+        WkdReleasePushLockExclusive(&Tracker->HashBuckets[hash].Lock);
 
         /* 全局进程列表 */
-        KeEnterCriticalRegion();
-        ExAcquirePushLockExclusive(&Tracker->ProcessListLock);
+        WkdAcquirePushLockExclusive(&Tracker->ProcessListLock);
         InsertTailList(&Tracker->ProcessList, &Handles->GlobalEntry);
         InterlockedIncrement(&Tracker->ProcessCount);
-        ExReleasePushLockExclusive(&Tracker->ProcessListLock);
-        KeLeaveCriticalRegion();
+        WkdReleasePushLockExclusive(&Tracker->ProcessListLock);
 
         /* 锁外释放被淘汰快照（L1926-1942） */
         while (!IsListEmpty(&evictedList)) {
@@ -1503,21 +1494,18 @@ HspInsertProcessHandles(
             existing = CONTAINING_RECORD(evicted, HS_PROCESS_HANDLES, HashEntry);
             InitializeListHead(&existing->HashEntry);
 
-            KeEnterCriticalRegion();
-            ExAcquirePushLockExclusive(&Tracker->ProcessListLock);
+            WkdAcquirePushLockExclusive(&Tracker->ProcessListLock);
             if (!IsListEmpty(&existing->GlobalEntry)) {
                 RemoveEntryList(&existing->GlobalEntry);
                 InitializeListHead(&existing->GlobalEntry);
                 InterlockedDecrement(&Tracker->ProcessCount);
             }
-            ExReleasePushLockExclusive(&Tracker->ProcessListLock);
-            KeLeaveCriticalRegion();
+            WkdReleasePushLockExclusive(&Tracker->ProcessListLock);
 
             HspDereferenceProcessHandles(Tracker, existing);
         }
     } else {
-        ExReleasePushLockExclusive(&Tracker->HashBuckets[hash].Lock);
-        KeLeaveCriticalRegion();
+        WkdReleasePushLockExclusive(&Tracker->HashBuckets[hash].Lock);
     }
 
     return STATUS_SUCCESS;
@@ -1543,8 +1531,7 @@ HspRemoveProcessHandles(
 
     hash = Handles->HashBucket;
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Tracker->HashBuckets[hash].Lock);
+    WkdAcquirePushLockExclusive(&Tracker->HashBuckets[hash].Lock);
 
     if (Handles->InHashTable) {
         RemoveEntryList(&Handles->HashEntry);
@@ -1554,19 +1541,16 @@ HspRemoveProcessHandles(
         wasInHashTable = TRUE;
     }
 
-    ExReleasePushLockExclusive(&Tracker->HashBuckets[hash].Lock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Tracker->HashBuckets[hash].Lock);
 
     /* 全局列表 */
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Tracker->ProcessListLock);
+    WkdAcquirePushLockExclusive(&Tracker->ProcessListLock);
     if (!IsListEmpty(&Handles->GlobalEntry)) {
         RemoveEntryList(&Handles->GlobalEntry);
         InitializeListHead(&Handles->GlobalEntry);
         InterlockedDecrement(&Tracker->ProcessCount);
     }
-    ExReleasePushLockExclusive(&Tracker->ProcessListLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Tracker->ProcessListLock);
 
     if (wasInHashTable) {
         HspDereferenceProcessHandles(Tracker, Handles);
@@ -1594,8 +1578,7 @@ HspCleanupStaleDuplications(
 
     InitializeListHead(&staleList);
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Tracker->DuplicationLock);
+    WkdAcquirePushLockExclusive(&Tracker->DuplicationLock);
 
     for (entry = Tracker->DuplicationList.Flink;
          entry != &Tracker->DuplicationList;
@@ -1611,8 +1594,7 @@ HspCleanupStaleDuplications(
         }
     }
 
-    ExReleasePushLockExclusive(&Tracker->DuplicationLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Tracker->DuplicationLock);
 
     /* 锁外释放（L2811-2815） */
     while (!IsListEmpty(&staleList)) {
@@ -1737,7 +1719,7 @@ HsInitialize(
 
     /* lookaside 列表 */
     ExInitializeNPagedLookasideList(
-        &tracker->HandleEntryLookaside, NULL, NULL, POOL_NX_ALLOCATION,
+        &tracker->HandleLookaside, NULL, NULL, POOL_NX_ALLOCATION,
         sizeof(HS_CACHED_HANDLE), HS_POOL_TAG_ENTRY, 0);
     ExInitializeNPagedLookasideList(
         &tracker->ProcessHandlesLookaside, NULL, NULL, POOL_NX_ALLOCATION,
@@ -1808,7 +1790,7 @@ Cleanup:
         ObDereferenceObject(tracker->WorkerThreadObject);
     }
     if (tracker->LookasideInitialized) {
-        ExDeleteNPagedLookasideList(&tracker->HandleEntryLookaside);
+        ExDeleteNPagedLookasideList(&tracker->HandleLookaside);
         ExDeleteNPagedLookasideList(&tracker->ProcessHandlesLookaside);
         ExDeleteNPagedLookasideList(&tracker->DuplicationLookaside);
     }
@@ -1866,8 +1848,7 @@ HsShutdown(
 
     /* 释放 hash 表全部快照（L987-1036） */
     for (i = 0; i < tracker->HashBucketCount; i++) {
-        KeEnterCriticalRegion();
-        ExAcquirePushLockExclusive(&tracker->HashBuckets[i].Lock);
+        WkdAcquirePushLockExclusive(&tracker->HashBuckets[i].Lock);
 
         while (!IsListEmpty(&tracker->HashBuckets[i].ProcessList)) {
             entry = RemoveHeadList(&tracker->HashBuckets[i].ProcessList);
@@ -1875,18 +1856,15 @@ HsShutdown(
             handles->InHashTable = FALSE;
             InterlockedDecrement(&tracker->HashBuckets[i].Count);
 
-            ExReleasePushLockExclusive(&tracker->HashBuckets[i].Lock);
-            KeLeaveCriticalRegion();
+            WkdReleasePushLockExclusive(&tracker->HashBuckets[i].Lock);
 
             /* 卸载全局列表 */
             if (!IsListEmpty(&handles->GlobalEntry)) {
-                KeEnterCriticalRegion();
-                ExAcquirePushLockExclusive(&tracker->ProcessListLock);
+                WkdAcquirePushLockExclusive(&tracker->ProcessListLock);
                 RemoveEntryList(&handles->GlobalEntry);
                 InitializeListHead(&handles->GlobalEntry);
                 InterlockedDecrement(&tracker->ProcessCount);
-                ExReleasePushLockExclusive(&tracker->ProcessListLock);
-                KeLeaveCriticalRegion();
+                WkdReleasePushLockExclusive(&tracker->ProcessListLock);
             }
 
             HspFreeAllHandleEntries(tracker, handles);
@@ -1895,37 +1873,31 @@ HsShutdown(
             }
             ExFreeToNPagedLookasideList(&tracker->ProcessHandlesLookaside, handles);
 
-            KeEnterCriticalRegion();
-            ExAcquirePushLockExclusive(&tracker->HashBuckets[i].Lock);
+            WkdAcquirePushLockExclusive(&tracker->HashBuckets[i].Lock);
         }
 
-        ExReleasePushLockExclusive(&tracker->HashBuckets[i].Lock);
-        KeLeaveCriticalRegion();
+        WkdReleasePushLockExclusive(&tracker->HashBuckets[i].Lock);
     }
 
     /* 释放全部复制记录（L1041-1059） */
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&tracker->DuplicationLock);
+    WkdAcquirePushLockExclusive(&tracker->DuplicationLock);
 
     while (!IsListEmpty(&tracker->DuplicationList)) {
         entry = RemoveHeadList(&tracker->DuplicationList);
         dupRecord = CONTAINING_RECORD(entry, HS_DUPLICATION_RECORD, ListEntry);
         InterlockedDecrement(&tracker->DuplicationCount);
 
-        ExReleasePushLockExclusive(&tracker->DuplicationLock);
-        KeLeaveCriticalRegion();
+        WkdReleasePushLockExclusive(&tracker->DuplicationLock);
 
         ExFreeToNPagedLookasideList(&tracker->DuplicationLookaside, dupRecord);
 
-        KeEnterCriticalRegion();
-        ExAcquirePushLockExclusive(&tracker->DuplicationLock);
+        WkdAcquirePushLockExclusive(&tracker->DuplicationLock);
     }
 
-    ExReleasePushLockExclusive(&tracker->DuplicationLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&tracker->DuplicationLock);
 
     if (tracker->LookasideInitialized) {
-        ExDeleteNPagedLookasideList(&tracker->HandleEntryLookaside);
+        ExDeleteNPagedLookasideList(&tracker->HandleLookaside);
         ExDeleteNPagedLookasideList(&tracker->ProcessHandlesLookaside);
         ExDeleteNPagedLookasideList(&tracker->DuplicationLookaside);
     }
@@ -2018,11 +1990,9 @@ HsRecordDuplication(
     }
     record->SuspicionFlags = suspicion;
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Tracker->DuplicationLock);
+    WkdAcquirePushLockExclusive(&Tracker->DuplicationLock);
     InsertTailList(&Tracker->DuplicationList, &record->ListEntry);
-    ExReleasePushLockExclusive(&Tracker->DuplicationLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Tracker->DuplicationLock);
 
     InterlockedIncrement64(&Tracker->Stats.DuplicationsRecorded);
     if (suspicion != HsSuspicion_None) {
@@ -2079,8 +2049,7 @@ HsGetHandlesInfo(
 
     RtlZeroMemory(Info, sizeof(HS_PROCESS_HANDLES_INFO));
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Handles->Lock);
+    WkdAcquirePushLockShared(&Handles->Lock);
 
     Info->ProcessId = Handles->ProcessId;
     Info->HandleCount = Handles->HandleCount;
@@ -2096,8 +2065,7 @@ HsGetHandlesInfo(
     Info->HighPrivilegeHandleCount = Handles->HighPrivilegeHandleCount;
     Info->SnapshotTime = Handles->SnapshotTime;
 
-    ExReleasePushLockShared(&Handles->Lock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Handles->Lock);
 
     return STATUS_SUCCESS;
 }
@@ -2125,8 +2093,7 @@ HsGetHandleByIndex(
 
     RtlZeroMemory(Info, sizeof(HS_HANDLE_INFO));
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Handles->Lock);
+    WkdAcquirePushLockShared(&Handles->Lock);
 
     for (entry = Handles->HandleList.Flink;
          entry != &Handles->HandleList;
@@ -2154,16 +2121,14 @@ HsGetHandleByIndex(
                     );
             }
 
-            ExReleasePushLockShared(&Handles->Lock);
-            KeLeaveCriticalRegion();
+            WkdReleasePushLockShared(&Handles->Lock);
             return STATUS_SUCCESS;
         }
 
         currentIndex++;
     }
 
-    ExReleasePushLockShared(&Handles->Lock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Handles->Lock);
 
     return STATUS_NO_MORE_ENTRIES;
 }
@@ -2352,8 +2317,7 @@ HspAnalyzeHandles(
     }
 
     /* 独占锁：聚合 + 更新缓存聚合字段（L1397-1429） */
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Handles->Lock);
+    WkdAcquirePushLockExclusive(&Handles->Lock);
 
     for (entry = Handles->HandleList.Flink;
          entry != &Handles->HandleList;
@@ -2369,8 +2333,7 @@ HspAnalyzeHandles(
     Handles->AggregatedSuspicion = aggregated;
     Handles->SuspicionScore = HspCalculateScore(aggregated);
 
-    ExReleasePushLockExclusive(&Handles->Lock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Handles->Lock);
 
     *Flags = aggregated;
     if (Score != NULL) {

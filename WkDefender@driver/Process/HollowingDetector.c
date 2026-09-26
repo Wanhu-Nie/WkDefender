@@ -49,6 +49,39 @@
 #endif
 
 //
+// 【2026-09-23 修复】用户态 PEB / RTL_USER_PROCESS_PARAMETERS 自包含读取结构。
+// ntddk.h 仅提供 PPEB / PRTL_USER_PROCESS_PARAMETERS 前向声明（不完整类型），
+// 无官方结构体定义；本文件按 x64/x86 双架构官方布局定义只读字段子集：
+//   WKD_PEB — 取 ImageBaseAddress(0x10/0x08) 与 ProcessParameters(0x20/0x10)；
+//   WKD_RTL_USER_PROCESS_PARAMETERS — 仅取 ImagePathName(0x08)。
+// 跨进程读取经 MiReadProcessMemory 完成，读取量小于官方完整结构，无越界风险。
+//
+typedef struct _WKD_PEB {
+    BOOLEAN InheritedAddressSpace;      /* 0x00 */
+    BOOLEAN ReadImageFileExecOptions;   /* 0x01 */
+    BOOLEAN BeingDebugged;              /* 0x02 */
+    UCHAR   BitField;                   /* 0x03 */
+#if defined(_WIN64)
+    ULONG   Reserved0;                  /* 0x04-0x07 对齐填充 */
+    PVOID   Mutant;                     /* 0x08 */
+    PVOID   ImageBaseAddress;           /* 0x10 */
+    PVOID   Ldr;                        /* 0x18 */
+    PVOID   ProcessParameters;          /* 0x20 */
+#else
+    PVOID   Mutant;                     /* 0x04 */
+    PVOID   ImageBaseAddress;           /* 0x08 */
+    PVOID   Ldr;                        /* 0x0C */
+    PVOID   ProcessParameters;          /* 0x10 */
+#endif
+} WKD_PEB, *PWKD_PEB;
+
+typedef struct _WKD_RTL_USER_PROCESS_PARAMETERS {
+    ULONG           Length;             /* 0x00 */
+    ULONG           MaximumLength;      /* 0x04 */
+    UNICODE_STRING  ImagePathName;      /* x64 0x08 / x86 0x08（UNICODE_STRING 自然对齐） */
+} WKD_RTL_USER_PROCESS_PARAMETERS, *PWKD_RTL_USER_PROCESS_PARAMETERS;
+
+//
 // PROCESS_BASIC_INFORMATION 已在 ntddk.h 中定义 — 无需重复定义。
 //
 
@@ -1331,8 +1364,7 @@ PhRegisterCallback(
         return STATUS_DEVICE_NOT_READY;
     }
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&internal->CallbackLock);
+    WkdAcquirePushLockExclusive(&internal->CallbackLock);
 
     for (i = 0; i < PH_MAX_CALLBACKS; i++) {
         if (!internal->Callbacks[i].InUse) {
@@ -1344,8 +1376,7 @@ PhRegisterCallback(
         }
     }
 
-    ExReleasePushLockExclusive(&internal->CallbackLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&internal->CallbackLock);
 
     return status;
 }
@@ -1370,8 +1401,7 @@ PhUnregisterCallback(
         return;
     }
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&internal->CallbackLock);
+    WkdAcquirePushLockExclusive(&internal->CallbackLock);
 
     for (i = 0; i < PH_MAX_CALLBACKS; i++) {
         if (internal->Callbacks[i].InUse &&
@@ -1383,8 +1413,7 @@ PhUnregisterCallback(
         }
     }
 
-    ExReleasePushLockExclusive(&internal->CallbackLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&internal->CallbackLock);
 }
 
 // ============================================================================
@@ -1731,7 +1760,7 @@ PhpAnalyzePEB(
 {
     NTSTATUS status = STATUS_SUCCESS;
     PPEB pebAddress = NULL;
-    PPEB peb = NULL;
+    PWKD_PEB peb = NULL;
     SIZE_T bytesRead = 0;
     UNICODE_STRING pebImagePath = { 0 };
 
@@ -1753,9 +1782,9 @@ PhpAnalyzePEB(
     // 读取完成后统一在 Cleanup 释放。
     // 跨进程读取经 Memory\MemoryIntegrity（MiReadProcessMemory）封装，无需 attach。
     //
-    peb = (PPEB)ExAllocatePool2(
+    peb = (PWKD_PEB)ExAllocatePool2(
         POOL_FLAG_NON_PAGED,
-        sizeof(PEB),
+        sizeof(WKD_PEB),
         PH_POOL_TAG_BUFFER
     );
     if (peb == NULL) {
@@ -1766,11 +1795,11 @@ PhpAnalyzePEB(
         Process,
         pebAddress,
         peb,
-        sizeof(PEB),
+        sizeof(WKD_PEB),
         &bytesRead
     );
 
-    if (!NT_SUCCESS(status) || bytesRead < sizeof(PEB)) {
+    if (!NT_SUCCESS(status) || bytesRead < sizeof(WKD_PEB)) {
         goto Cleanup;
     }
 
@@ -1782,17 +1811,17 @@ PhpAnalyzePEB(
     // 恶意进程可能将其指向内核空间。
     //
     if (peb->ProcessParameters != NULL && ShadowStrikeIsUserAddress(peb->ProcessParameters)) {
-        RTL_USER_PROCESS_PARAMETERS params = { 0 };
+        WKD_RTL_USER_PROCESS_PARAMETERS params = { 0 };
 
         status = MiReadProcessMemory(
             Process,
             peb->ProcessParameters,
             &params,
-            sizeof(RTL_USER_PROCESS_PARAMETERS),
+            sizeof(WKD_RTL_USER_PROCESS_PARAMETERS),
             &bytesRead
         );
 
-        if (NT_SUCCESS(status) && bytesRead >= sizeof(RTL_USER_PROCESS_PARAMETERS)) {
+        if (NT_SUCCESS(status) && bytesRead >= sizeof(WKD_RTL_USER_PROCESS_PARAMETERS)) {
             //
             // 从进程内存读取映像路径名
             // H-6 修复：同时验证 params.ImagePathName.Buffer 是否为用户态地址
@@ -2105,8 +2134,7 @@ PhpInvokeCallbacks(
         PVOID Context;
     } snapshot[PH_MAX_CALLBACKS];
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Detector->CallbackLock);
+    WkdAcquirePushLockShared(&Detector->CallbackLock);
 
     for (i = 0; i < PH_MAX_CALLBACKS; i++) {
         if (Detector->Callbacks[i].InUse && Detector->Callbacks[i].Callback != NULL) {
@@ -2116,8 +2144,7 @@ PhpInvokeCallbacks(
         }
     }
 
-    ExReleasePushLockShared(&Detector->CallbackLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Detector->CallbackLock);
 
     //
     // 在锁外调用 — 避免死锁

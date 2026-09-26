@@ -17,14 +17,15 @@
 /*                                                   */
 /*  职责：只做 PID 信任逻辑（播种/继承/热查询/终止）， */
 /*  不维护规则表（规则表在 ExemptsManager）。          */
-/*  状态与 rundown 归 EXEMPT_ENGINE（门面集中持有）。*/
+/*  状态与 rundown 归 WKD_EXEMPTION_ENGINE（门面集中持有）。*/
 /**************************************************/
 
 #include "ExemptsInternal.h"
-#include "../Utils.h"
+#include "../Common/Utils.h"
+#include "../Include/FileUtils.h"   /* CoGetBasenameFromPath（2026-09-23 迁移至 FileUtils.c，ExemptPid.c 经本头使用） */
 
 #ifdef ALLOC_PRAGMA
-#pragma alloc_text(PAGE, CopInitializeExemptPid)
+#pragma alloc_text(PAGE, ExtpInitializePidExemption)
 #endif
 
 /**************************************************/
@@ -38,54 +39,57 @@
 /**************************************************/
 
 _IRQL_requires_max_(DISPATCH_LEVEL)
+_Must_inspect_result_
 static FORCEINLINE ULONG
-ExemptPidBitmapIndex(
+ExtpGetExemptedPidBitmapIndex(
     _In_ HANDLE ProcessId
     )
 {
-    return (ULONG)((ULONG_PTR)ProcessId / 32);
+    return (ULONG)(HandleToUlong(ProcessId) / 32);
 }
 
 _IRQL_requires_max_(DISPATCH_LEVEL)
+_Must_inspect_result_
 static FORCEINLINE ULONG
-ExemptPidBitmapBit(
+ExtpGetExemptedPidBitmapBit(
     _In_ HANDLE ProcessId
     )
 {
-    return (ULONG)((ULONG_PTR)ProcessId % 32);
+    return (ULONG)(HandleToUlong(ProcessId) % 32);
 }
 
 _IRQL_requires_max_(DISPATCH_LEVEL)
+_Must_inspect_result_
 static FORCEINLINE BOOLEAN
-ExemptPidBitmapTest(
+ExtpExemptedPidBitmapTest(
     _In_ PULONG Bitmap,
     _In_ HANDLE ProcessId
     )
 {
-    return (InterlockedOr((volatile LONG*)&Bitmap[ExemptPidBitmapIndex(ProcessId)], 0)
-            & (1L << ExemptPidBitmapBit(ProcessId))) != 0;
+    return (InterlockedOr(&Bitmap[ExtpGetExemptedPidBitmapIndex(ProcessId)], 0)
+            & (1L << ExtpGetExemptedPidBitmapBit(ProcessId))) != 0;
 }
 
 _IRQL_requires_max_(DISPATCH_LEVEL)
 static FORCEINLINE VOID
-ExemptPidBitmapSet(
+CopExemptedPidBitmapSet(
     _In_ PULONG Bitmap,
     _In_ HANDLE ProcessId
     )
 {
-    InterlockedOr((volatile LONG*)&Bitmap[ExemptPidBitmapIndex(ProcessId)],
-                  1L << ExemptPidBitmapBit(ProcessId));
+    InterlockedOr((volatile LONG*)&Bitmap[ExtpGetExemptedPidBitmapIndex(ProcessId)],
+                  1L << ExtpGetExemptedPidBitmapBit(ProcessId));
 }
 
 _IRQL_requires_max_(DISPATCH_LEVEL)
 static FORCEINLINE VOID
-ExemptPidBitmapClear(
+CopExemptedPidBitmapClear(
     _In_ PULONG Bitmap,
     _In_ HANDLE ProcessId
     )
 {
-    InterlockedAnd((volatile LONG*)&Bitmap[ExemptPidBitmapIndex(ProcessId)],
-                   ~(1L << ExemptPidBitmapBit(ProcessId)));
+    InterlockedAnd((volatile LONG*)&Bitmap[ExtpGetExemptedPidBitmapIndex(ProcessId)],
+                   ~(1L << ExtpGetExemptedPidBitmapBit(ProcessId)));
 }
 
 _IRQL_requires_max_(APC_LEVEL)
@@ -103,8 +107,8 @@ ExemptPidHashBucket(
  */
 _IRQL_requires_max_(APC_LEVEL)
 static BOOLEAN
-ExemptPidFindInHash(
-    _In_ PEXEMPT_PID_CONTEXT Ctx,
+ExtpLookupExemptedProcessByProcessId(
+    _In_ const PWKD_PID_EXEMPTION Exemption,
     _In_ HANDLE ProcessId,
     _Out_opt_ PEXEMPT_REASON Reason,
     _Out_opt_ PBOOLEAN InheritToChildren,
@@ -117,11 +121,10 @@ ExemptPidFindInHash(
     PEXEMPT_PID_ENTRY pidEntry;
     BOOLEAN found = FALSE;
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Ctx->HashLock);
+    WkdAcquirePushLockShared(&Exemption->HashLock);
 
-    for (entry = Ctx->HashBuckets[bucket].ListHead.Flink;
-         entry != &Ctx->HashBuckets[bucket].ListHead;
+    for (entry = Exemption->HashBuckets[bucket].ListHead.Flink;
+         entry != &Exemption->HashBuckets[bucket].ListHead;
          entry = entry->Flink) {
 
         pidEntry = CONTAINING_RECORD(entry, EXEMPT_PID_ENTRY, ListEntry);
@@ -145,8 +148,7 @@ ExemptPidFindInHash(
         }
     }
 
-    ExReleasePushLockShared(&Ctx->HashLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Exemption->HashLock);
 
     return found;
 }
@@ -157,7 +159,7 @@ ExemptPidFindInHash(
 _IRQL_requires_max_(APC_LEVEL)
 static NTSTATUS
 ExemptPidAddToHash(
-    _In_ PEXEMPT_PID_CONTEXT Ctx,
+    _In_ PWKD_PID_EXEMPTION Exemption,
     _In_ HANDLE ProcessId,
     _In_ HANDLE ParentProcessId,
     _In_ EXEMPT_REASON Reason,
@@ -189,29 +191,26 @@ ExemptPidAddToHash(
     entry->InheritanceDepth = InheritanceDepth;
     entry->Permanent = Permanent;
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Ctx->HashLock);
+    WkdAcquirePushLockExclusive(&Exemption->HashLock);
 
-    for (listEntry = Ctx->HashBuckets[bucket].ListHead.Flink;
-         listEntry != &Ctx->HashBuckets[bucket].ListHead;
+    for (listEntry = Exemption->HashBuckets[bucket].ListHead.Flink;
+         listEntry != &Exemption->HashBuckets[bucket].ListHead;
          listEntry = listEntry->Flink) {
 
         existingEntry = CONTAINING_RECORD(listEntry, EXEMPT_PID_ENTRY, ListEntry);
 
         if (existingEntry->ProcessId == ProcessId) {
-            ExReleasePushLockExclusive(&Ctx->HashLock);
-            KeLeaveCriticalRegion();
+            WkdReleasePushLockExclusive(&Exemption->HashLock);
             ExFreePoolWithTag(entry, EXEMPT_PID_POOL_TAG);
             return STATUS_OBJECT_NAME_COLLISION;
         }
     }
 
-    InsertHeadList(&Ctx->HashBuckets[bucket].ListHead, &entry->ListEntry);
-    InterlockedIncrement(&Ctx->HashBuckets[bucket].EntryCount);
-    InterlockedIncrement(&Ctx->ActiveRecords);
+    InsertHeadList(&Exemption->HashBuckets[bucket].ListHead, &entry->ListEntry);
+    InterlockedIncrement(&Exemption->HashBuckets[bucket].EntryCount);
+    InterlockedIncrement(&Exemption->ActiveRecords);
 
-    ExReleasePushLockExclusive(&Ctx->HashLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Exemption->HashLock);
 
     return STATUS_SUCCESS;
 }
@@ -222,7 +221,7 @@ ExemptPidAddToHash(
 _IRQL_requires_max_(APC_LEVEL)
 static VOID
 ExemptPidRemoveFromHash(
-    _In_ PEXEMPT_PID_CONTEXT Ctx,
+    _In_ PWKD_PID_EXEMPTION Exemption,
     _In_ HANDLE ProcessId
     )
 {
@@ -231,11 +230,10 @@ ExemptPidRemoveFromHash(
     PEXEMPT_PID_ENTRY pidEntry;
     PEXEMPT_PID_ENTRY toRemove = NULL;
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Ctx->HashLock);
+    WkdAcquirePushLockExclusive(&Exemption->HashLock);
 
-    for (entry = Ctx->HashBuckets[bucket].ListHead.Flink;
-         entry != &Ctx->HashBuckets[bucket].ListHead;
+    for (entry = Exemption->HashBuckets[bucket].ListHead.Flink;
+         entry != &Exemption->HashBuckets[bucket].ListHead;
          entry = entry->Flink) {
 
         pidEntry = CONTAINING_RECORD(entry, EXEMPT_PID_ENTRY, ListEntry);
@@ -243,14 +241,13 @@ ExemptPidRemoveFromHash(
         if (pidEntry->ProcessId == ProcessId) {
             toRemove = pidEntry;
             RemoveEntryList(&pidEntry->ListEntry);
-            InterlockedDecrement(&Ctx->HashBuckets[bucket].EntryCount);
-            InterlockedDecrement(&Ctx->ActiveRecords);
+            InterlockedDecrement(&Exemption->HashBuckets[bucket].EntryCount);
+            InterlockedDecrement(&Exemption->ActiveRecords);
             break;
         }
     }
 
-    ExReleasePushLockExclusive(&Ctx->HashLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Exemption->HashLock);
 
     if (toRemove != NULL) {
         ExFreePoolWithTag(toRemove, EXEMPT_PID_POOL_TAG);
@@ -264,7 +261,7 @@ ExemptPidRemoveFromHash(
 _IRQL_requires_max_(APC_LEVEL)
 static BOOLEAN
 CopCheckParentInheritedPidExempt(
-    _In_ PEXEMPT_PID_CONTEXT Ctx,
+    _In_ PWKD_PID_EXEMPTION Exemption,
     _In_ HANDLE ParentProcessId,
     _Out_ PEXEMPT_REASON Reason,
     _Out_ PULONG ChildDepth
@@ -272,7 +269,7 @@ CopCheckParentInheritedPidExempt(
 {
     ULONG ppid;
 
-    if (!Ctx || !ParentProcessId || !Reason || !ChildDepth) {
+    if (!Exemption || !ParentProcessId || !Reason || !ChildDepth) {
         return FALSE;
     }
     *Reason = ExemptReason_None;
@@ -280,9 +277,9 @@ CopCheckParentInheritedPidExempt(
 
     ppid = HandleToULong(ParentProcessId);
     if (ppid < EXEMPT_PID_BITMAP_LIMIT) {
-        if (ExemptPidBitmapTest(Ctx->InheritBitmap, ParentProcessId)) {
-            UINT8 parentDepth = (Ctx->InheritDepthMap != NULL)
-                ? Ctx->InheritDepthMap[ppid] : 0;
+        if (ExtpExemptedPidBitmapTest(Exemption->InheritBitmap, ParentProcessId)) {
+            UINT8 parentDepth = (Exemption->InheritDepthMap != NULL)
+                ? Exemption->InheritDepthMap[ppid] : 0;
 
             if (parentDepth < EXEMPT_MAX_INHERIT_DEPTH) {
                 *Reason = ExemptReason_TrustedParent;
@@ -298,7 +295,7 @@ CopCheckParentInheritedPidExempt(
         BOOLEAN hashInherit = FALSE;
         UINT8 hashDepth = 0;
 
-        if (ExemptPidFindInHash(Ctx, ParentProcessId, &hashReason, &hashInherit,
+        if (ExtpLookupExemptedProcessByProcessId(Exemption, ParentProcessId, &hashReason, &hashInherit,
                                 NULL, &hashDepth)) {
             if (hashInherit && hashDepth < EXEMPT_MAX_INHERIT_DEPTH) {
                 *Reason = ExemptReason_TrustedParent;
@@ -317,7 +314,7 @@ CopCheckParentInheritedPidExempt(
 _IRQL_requires_max_(APC_LEVEL)
 static VOID
 CopTrustExemptedPid(
-    _In_ PEXEMPT_PID_CONTEXT Ctx,
+    _In_ PWKD_PID_EXEMPTION Exemption,
     _In_ HANDLE ProcessId,
     _In_opt_ HANDLE ParentProcessId,
     _In_ EXEMPT_REASON Reason,
@@ -327,25 +324,25 @@ CopTrustExemptedPid(
 {
     ULONG ppid;
 
-    if (!Ctx || !ProcessId || 
+    if (!Exemption || !ProcessId || 
         Reason == ExemptReason_None || Depth == 0) {
         return;
     }
 
     ppid = HandleToULong(ParentProcessId);
     if (ppid != 0 && ppid < EXEMPT_PID_BITMAP_LIMIT) {
-        if (!ExemptPidBitmapTest(Ctx->TrustedBitmap, ProcessId)) {
-            InterlockedIncrement(&Ctx->ActiveRecords);
+        if (!ExtpExemptedPidBitmapTest(Exemption->TrustedBitmap, ProcessId)) {
+            InterlockedIncrement(&Exemption->ActiveRecords);
         }
-        ExemptPidBitmapSet(Ctx->TrustedBitmap, ProcessId);
+        CopExemptedPidBitmapSet(Exemption->TrustedBitmap, ProcessId);
 
         if (InheritToChildren) {
-            ExemptPidBitmapSet(Ctx->InheritBitmap, ProcessId);
-            Ctx->InheritDepthMap[ppid] = Depth;
+            CopExemptedPidBitmapSet(Exemption->InheritBitmap, ProcessId);
+            Exemption->InheritDepthMap[ppid] = Depth;
         }
     } else {
         /* 未提供ParentProcessId或超限 */
-        ExemptPidAddToHash(Ctx, ProcessId, ParentProcessId, Reason,
+        ExemptPidAddToHash(Exemption, ProcessId, ParentProcessId, Reason,
                            InheritToChildren, Depth, FALSE);
     }
 }
@@ -356,22 +353,22 @@ CopTrustExemptedPid(
 
 _Use_decl_annotations_
 NTSTATUS
-CopInitializeExemptPid(
-    _Inout_ PEXEMPT_ENGINE Engine
+ExtpInitializePidExemption(
+    VOID
     )
 /*++
 Routine Description:
     初始化 TrustedPID 引擎：分配双位图 + 继承深度表，初始化哈希桶与锁。
-    状态机归 EXEMPT_ENGINE（由门面管理，调用时处于 INITIALIZING）。
+    状态机归 WKD_EXEMPTION_ENGINE（由门面管理，调用时处于 INITIALIZING）。
 
 Arguments:
-    Engine - 子系统全局结构体（PID 上下文位于 Engine->PidContext）。
+    无。
 
 Return Value:
     STATUS_SUCCESS / 分配失败状态。
 --*/
 {
-    PEXEMPT_PID_CONTEXT ctx = &Engine->PidContext;
+    PWKD_PID_EXEMPTION ctx = &WkdExempts.PidContext;
     NTSTATUS status = STATUS_SUCCESS;
 
     PAGED_CODE();
@@ -437,7 +434,7 @@ Cleanup:
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID
 ExemptPidShutdown(
-    _Inout_ PEXEMPT_ENGINE Engine
+    VOID
     )
 /*++
 Routine Description:
@@ -445,21 +442,20 @@ Routine Description:
     调用前门面已停清理线程并排空 rundown（无在途查询）。
 
 Arguments:
-    Engine - 子系统全局结构体。
+    无。
 
 Return Value:
     无。
 --*/
 {
-    PEXEMPT_PID_CONTEXT ctx = &Engine->PidContext;
+    PWKD_PID_EXEMPTION ctx = &WkdExempts.PidContext;
     PLIST_ENTRY entry;
     PEXEMPT_PID_ENTRY pidEntry;
     ULONG i;
 
     PAGED_CODE();
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&ctx->HashLock);
+    WkdAcquirePushLockExclusive(&ctx->HashLock);
 
     for (i = 0; i < EXEMPT_PID_HASH_BUCKETS; i++) {
         while (!IsListEmpty(&ctx->HashBuckets[i].ListHead)) {
@@ -470,8 +466,7 @@ Return Value:
         ctx->HashBuckets[i].EntryCount = 0;
     }
 
-    ExReleasePushLockExclusive(&ctx->HashLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&ctx->HashLock);
 
     if (ctx->InheritDepthMap != NULL) {
         ExFreePoolWithTag(ctx->InheritDepthMap, EXEMPT_PID_POOL_TAG);
@@ -496,7 +491,6 @@ Return Value:
 _Use_decl_annotations_
 BOOLEAN
 CopExemptCreatedProcessInternal(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ HANDLE ProcessId,
     _In_opt_ HANDLE ParentProcessId,
     _In_opt_ PCUNICODE_STRING ImagePath
@@ -507,7 +501,6 @@ Routine Description:
     命中则置可信位图（可继承，记录继承深度）。
 
 Arguments:
-    Engine         - 子系统全局结构体。
     ProcessId      - 新进程 ID。
     ParentProcessId- 父进程 ID（可选）。
     ImagePath      - 镜像路径（可选），必须经过标准化为Dos风格且小写。
@@ -516,24 +509,23 @@ Return Value:
     TRUE 进程被排除（可信）。
 --*/
 {
-    PEXEMPT_PID_CONTEXT ctx;
+    PWKD_PID_EXEMPTION ctx;
     BOOLEAN excluded = FALSE;
     EXEMPT_REASON reason = ExemptReason_None;
     ULONG inheritDepth = 1;
 
-    if (!Engine || !ProcessId) {
-        return STATUS_INVALID_PARAMETER;
+    if (!ProcessId) {
+        return FALSE;
     }
-    ctx = &Engine->PidContext;
+    ctx = &WkdExempts.PidContext;
 
     /*
      * 步骤 1/2: 路径排除 → 进程名排除（从路径提取 basename）。
      */
     if (ImagePath && ImagePath->Buffer && ImagePath->Length > 0) {
-        NTSTATUS status;
         UNICODE_STRING basename = { 0 };
 
-        if (CopCheckPathExempted(Engine, ImagePath, NULL)) {
+        if (CopCheckPathExempted(ImagePath, NULL)) {
             excluded = TRUE;
             reason = ExemptReason_PathExclusion;
         }
@@ -541,15 +533,14 @@ Return Value:
         if (!excluded &&
             /* 提取basename，零拷贝 */
             NT_SUCCESS(CoGetBasenameFromPath(ImagePath, &basename))) {
-            if (CopCheckProcessExemptedByIdOrName(Engine, ProcessId, &basename)) {
+            if (CopCheckProcessExemptedByIdOrName(ProcessId, &basename)) {
                 excluded = TRUE;
                 reason = ExemptReason_ProcessNameMatch;
             }
         }
     }
 
-Skip:
-    /*
+/*
      * 步骤 3: 父进程继承（父在可继承集且深度未超限）。
      */
     //if (!excluded && ctx->EnableInheritance) {
@@ -571,7 +562,6 @@ Skip:
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID
 ExemptPidOnProcessTerminate(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ HANDLE ProcessId
     )
 /*++
@@ -579,22 +569,21 @@ Routine Description:
     进程终止：从可信集移除（位图/哈希集 + 继承深度表）。
 
 Arguments:
-    Engine    - 子系统全局结构体。
     ProcessId - 终止进程 ID。
 
 Return Value:
     无。
 --*/
 {
-    PEXEMPT_PID_CONTEXT ctx = &Engine->PidContext;
+    PWKD_PID_EXEMPTION ctx = &WkdExempts.PidContext;
     ULONG_PTR pidValue = (ULONG_PTR)ProcessId;
 
     PAGED_CODE();
 
     if (pidValue < EXEMPT_PID_BITMAP_LIMIT) {
-        if (ExemptPidBitmapTest(ctx->TrustedBitmap, ProcessId)) {
-            ExemptPidBitmapClear(ctx->TrustedBitmap, ProcessId);
-            ExemptPidBitmapClear(ctx->InheritBitmap, ProcessId);
+        if (ExtpExemptedPidBitmapTest(ctx->TrustedBitmap, ProcessId)) {
+            CopExemptedPidBitmapClear(ctx->TrustedBitmap, ProcessId);
+            CopExemptedPidBitmapClear(ctx->InheritBitmap, ProcessId);
             if (ctx->InheritDepthMap != NULL) {
                 ctx->InheritDepthMap[pidValue] = 0;
             }
@@ -609,47 +598,36 @@ Return Value:
 /*                  查询/播种 API                  */
 /**************************************************/
 
-_IRQL_requires_max_(APC_LEVEL)
+_Use_decl_annotations_
 BOOLEAN
-ExemptPidIsTrusted(
-    _In_ PEXEMPT_ENGINE Engine,
+ExtpShouldTrutProcessByProcessId(
     _In_ HANDLE ProcessId
     )
 /*++
 Routine Description:
     热路径 O(1) 可信查询。低 PID 位图无锁原子读；高 PID 哈希集锁读。
-    调用方（门面 ExemptsIsProcessTrusted）须已获取全局 rundown 保护。
+    调用方（门面 ExtShouldTrutProcess）须已获取全局 rundown 保护。
 
 Arguments:
-    Engine    - 子系统全局结构体。
     ProcessId - 进程 ID。
 
 Return Value:
     TRUE 进程可信（排除）。
 --*/
 {
-    PEXEMPT_PID_CONTEXT ctx = &Engine->PidContext;
-    ULONG_PTR pidValue = (ULONG_PTR)ProcessId;
+    PWKD_PID_EXEMPTION pidExt = &WkdExempts.PidContext;
 
-    if (ProcessId == NULL) {
-        return FALSE;
+    if (!ProcessId) return FALSE;
+
+    if (HandleToULong(ProcessId) < EXEMPT_PID_BITMAP_LIMIT) {
+        return ExtpExemptedPidBitmapTest(pidExt->TrustedBitmap, ProcessId);
     }
-
-    if (ctx->TrustedBitmap == NULL) {
-        return FALSE;
-    }
-
-    if (pidValue < EXEMPT_PID_BITMAP_LIMIT) {
-        return ExemptPidBitmapTest(ctx->TrustedBitmap, ProcessId);
-    }
-
-    return ExemptPidFindInHash(ctx, ProcessId, NULL, NULL, NULL, NULL);
+    return ExtpLookupExemptedProcessByProcessId(pidExt, ProcessId, NULL, NULL, NULL, NULL);
 }
 
 _IRQL_requires_max_(APC_LEVEL)
 VOID
 ExemptPidMarkTrusted(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ HANDLE ProcessId
     )
 /*++
@@ -658,21 +636,20 @@ Routine Description:
     不参与继承（不置 InheritBitmap），深度为 0。
 
 Arguments:
-    Engine    - 子系统全局结构体。
     ProcessId - 进程 ID。
 
 Return Value:
     无。
 --*/
 {
-    PEXEMPT_PID_CONTEXT ctx = &Engine->PidContext;
+    PWKD_PID_EXEMPTION ctx = &WkdExempts.PidContext;
     ULONG_PTR pidValue = (ULONG_PTR)ProcessId;
 
     if (pidValue < EXEMPT_PID_BITMAP_LIMIT) {
-        if (!ExemptPidBitmapTest(ctx->TrustedBitmap, ProcessId)) {
+        if (!ExtpExemptedPidBitmapTest(ctx->TrustedBitmap, ProcessId)) {
             InterlockedIncrement(&ctx->ActiveRecords);
         }
-        ExemptPidBitmapSet(ctx->TrustedBitmap, ProcessId);
+        CopExemptedPidBitmapSet(ctx->TrustedBitmap, ProcessId);
         if (ctx->InheritDepthMap != NULL) {
             ctx->InheritDepthMap[pidValue] = 0;
         }

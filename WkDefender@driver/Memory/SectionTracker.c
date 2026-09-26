@@ -1,4 +1,4 @@
-/*
+﻿/*
  * ShadowStrike - Enterprise NGAV/EDR Platform
  * Copyright (C) 2026 ShadowStrike Security
  *
@@ -73,6 +73,7 @@
 #include <bcrypt.h>
 #include "../Common/PeriodicTimer.h"
 #include "../Common/BCryptUtils.h"
+#include "../Common/Utils.h"   /* 2026-09-23 修复：WkdAcquirePushLock* 封装（原缺失致 C4013） */
 
 //
 // 内核 BCrypt API 需要链接 bcrypt.lib
@@ -143,7 +144,7 @@ typedef struct _SEC_TRACKER_INTERNAL {
     WKD_PERIODIC_TIMER CleanupTimer;
     EX_RUNDOWN_REF RundownRef;
 
-    NPAGED_LOOKASIDE_LIST EntryLookaside;
+    NPAGED_LOOKASIDE_LIST Lookaside;
     NPAGED_LOOKASIDE_LIST MapLookaside;
     BOOLEAN LookasideInitialized;
 
@@ -383,7 +384,7 @@ SecInitialize(
     // Initialize lookaside lists
     //
     ExInitializeNPagedLookasideList(
-        &internal->EntryLookaside,
+        &internal->Lookaside,
         NULL,
         NULL,
         POOL_NX_ALLOCATION,
@@ -456,7 +457,7 @@ Cleanup:
         }
 
         if (internal->LookasideInitialized) {
-            ExDeleteNPagedLookasideList(&internal->EntryLookaside);
+            ExDeleteNPagedLookasideList(&internal->Lookaside);
             ExDeleteNPagedLookasideList(&internal->MapLookaside);
         }
 
@@ -525,8 +526,7 @@ SecShutdown(
     //
     // All operations are drained. Free all section entries under exclusive lock.
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Tracker->SectionLock);
+    WkdAcquirePushLockExclusive(&Tracker->SectionLock);
 
     while (!IsListEmpty(&Tracker->SectionList)) {
         listEntry = RemoveHeadList(&Tracker->SectionList);
@@ -550,8 +550,7 @@ SecShutdown(
         SecpFreeEntryToPool(internal, entry);
     }
 
-    ExReleasePushLockExclusive(&Tracker->SectionLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Tracker->SectionLock);
 
     //
     // Free hash table
@@ -568,7 +567,7 @@ SecShutdown(
     // Delete lookaside lists
     //
     if (internal->LookasideInitialized) {
-        ExDeleteNPagedLookasideList(&internal->EntryLookaside);
+        ExDeleteNPagedLookasideList(&internal->Lookaside);
         ExDeleteNPagedLookasideList(&internal->MapLookaside);
         internal->LookasideInitialized = FALSE;
     }
@@ -751,12 +750,10 @@ SecTrackSectionCreate(
     // SEC-M1 fix: Quota check moved inside lock to prevent TOCTOU race
     // where two threads both pass the check and both insert.
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Tracker->SectionLock);
+    WkdAcquirePushLockExclusive(&Tracker->SectionLock);
 
     if ((ULONG)Tracker->SectionCount >= Tracker->Config.MaxSections) {
-        ExReleasePushLockExclusive(&Tracker->SectionLock);
-        KeLeaveCriticalRegion();
+        WkdReleasePushLockExclusive(&Tracker->SectionLock);
 
         SecpFreeEntryResources(internal, entry);
         SecpFreeEntryToPool(internal, entry);
@@ -774,8 +771,7 @@ SecTrackSectionCreate(
             *SectionId = existing->SectionId;
         }
 
-        ExReleasePushLockExclusive(&Tracker->SectionLock);
-        KeLeaveCriticalRegion();
+        WkdReleasePushLockExclusive(&Tracker->SectionLock);
 
         //
         // Clean up the entry we prepared but won't insert
@@ -788,8 +784,7 @@ SecTrackSectionCreate(
 
     SecpInsertEntryLocked(internal, entry);
 
-    ExReleasePushLockExclusive(&Tracker->SectionLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Tracker->SectionLock);
 
     //
     // Update statistics
@@ -844,16 +839,14 @@ SecTrackSectionMap(
     //
     // Find section entry under shared lock, take a reference
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Tracker->SectionLock);
+    WkdAcquirePushLockShared(&Tracker->SectionLock);
 
     entry = SecpFindEntryLocked(internal, SectionObject);
     if (entry != NULL) {
         SecpAddEntryRef(entry);
     }
 
-    ExReleasePushLockShared(&Tracker->SectionLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Tracker->SectionLock);
 
     if (entry == NULL) {
         SecpReleaseReference(internal);
@@ -887,8 +880,7 @@ SecTrackSectionMap(
     //
     // Insert under push lock (not spin lock — CRITICAL-1 fix)
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&entry->MapListLock);
+    WkdAcquirePushLockExclusive(&entry->MapListLock);
 
     InsertTailList(&entry->MapList, &mapEntry->ListEntry);
     InterlockedIncrement(&entry->MapCount);
@@ -905,8 +897,7 @@ SecTrackSectionMap(
 
     KeQuerySystemTime(&entry->LastMapTime);
 
-    ExReleasePushLockExclusive(&entry->MapListLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&entry->MapListLock);
 
     SecpUpdateSuspicionScore(entry);
 
@@ -953,8 +944,7 @@ SecTrackSectionUnmap(
     // CRITICAL-1 fix: Use push lock throughout, no spin lock nesting.
     // Acquire SectionLock shared, then MapListLock exclusive per entry.
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Tracker->SectionLock);
+    WkdAcquirePushLockShared(&Tracker->SectionLock);
 
     for (listEntry = Tracker->SectionList.Flink;
          listEntry != &Tracker->SectionList;
@@ -995,8 +985,7 @@ SecTrackSectionUnmap(
         }
     }
 
-    ExReleasePushLockShared(&Tracker->SectionLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Tracker->SectionLock);
 
     if (found) {
         InterlockedIncrement64(&Tracker->Stats.TotalUnmapped);
@@ -1031,8 +1020,7 @@ SecUntrackSection(
     // CRITICAL-4 fix: Remove from lists under exclusive lock,
     // then release the entry via ref-counting. Do NOT free directly.
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Tracker->SectionLock);
+    WkdAcquirePushLockExclusive(&Tracker->SectionLock);
 
     entry = SecpFindEntryLocked(internal, SectionObject);
 
@@ -1041,8 +1029,7 @@ SecUntrackSection(
         entry->RemovedFromTracker = TRUE;
     }
 
-    ExReleasePushLockExclusive(&Tracker->SectionLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Tracker->SectionLock);
 
     if (entry == NULL) {
         SecpReleaseReference(internal);
@@ -1088,8 +1075,7 @@ SecGetSectionInfo(
         return STATUS_DEVICE_NOT_READY;
     }
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Tracker->SectionLock);
+    WkdAcquirePushLockShared(&Tracker->SectionLock);
 
     entry = SecpFindEntryLocked(internal, SectionObject);
 
@@ -1097,8 +1083,7 @@ SecGetSectionInfo(
         SecpFillSectionInfo(entry, Info);
     }
 
-    ExReleasePushLockShared(&Tracker->SectionLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Tracker->SectionLock);
 
     SecpReleaseReference(internal);
 
@@ -1130,8 +1115,7 @@ SecGetSectionById(
         return STATUS_DEVICE_NOT_READY;
     }
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Tracker->SectionLock);
+    WkdAcquirePushLockShared(&Tracker->SectionLock);
 
     for (listEntry = Tracker->SectionList.Flink;
          listEntry != &Tracker->SectionList;
@@ -1146,8 +1130,7 @@ SecGetSectionById(
         }
     }
 
-    ExReleasePushLockShared(&Tracker->SectionLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Tracker->SectionLock);
 
     SecpReleaseReference(internal);
 
@@ -1180,8 +1163,7 @@ SecFindSectionByFile(
         return STATUS_DEVICE_NOT_READY;
     }
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Tracker->SectionLock);
+    WkdAcquirePushLockShared(&Tracker->SectionLock);
 
     for (listEntry = Tracker->SectionList.Flink;
          listEntry != &Tracker->SectionList;
@@ -1197,8 +1179,7 @@ SecFindSectionByFile(
         }
     }
 
-    ExReleasePushLockShared(&Tracker->SectionLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Tracker->SectionLock);
 
     SecpReleaseReference(internal);
 
@@ -1234,8 +1215,7 @@ SecAnalyzeSection(
         return STATUS_DEVICE_NOT_READY;
     }
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Tracker->SectionLock);
+    WkdAcquirePushLockShared(&Tracker->SectionLock);
 
     entry = SecpFindEntryLocked(internal, SectionObject);
 
@@ -1243,8 +1223,7 @@ SecAnalyzeSection(
         SecpAddEntryRef(entry);
     }
 
-    ExReleasePushLockShared(&Tracker->SectionLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Tracker->SectionLock);
 
     if (entry == NULL) {
         SecpReleaseReference(internal);
@@ -1287,16 +1266,14 @@ SecDetectDoppelganging(
         return STATUS_DEVICE_NOT_READY;
     }
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Tracker->SectionLock);
+    WkdAcquirePushLockShared(&Tracker->SectionLock);
 
     entry = SecpFindEntryLocked(internal, SectionObject);
     if (entry != NULL) {
         SecpAddEntryRef(entry);
     }
 
-    ExReleasePushLockShared(&Tracker->SectionLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Tracker->SectionLock);
 
     if (entry == NULL) {
         SecpReleaseReference(internal);
@@ -1360,8 +1337,7 @@ SecGetSuspiciousSections(
         return STATUS_DEVICE_NOT_READY;
     }
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Tracker->SectionLock);
+    WkdAcquirePushLockShared(&Tracker->SectionLock);
 
     for (listEntry = Tracker->SectionList.Flink;
          listEntry != &Tracker->SectionList && count < MaxEntries;
@@ -1375,8 +1351,7 @@ SecGetSuspiciousSections(
         }
     }
 
-    ExReleasePushLockShared(&Tracker->SectionLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Tracker->SectionLock);
 
     *EntryCount = count;
 
@@ -1420,16 +1395,14 @@ SecGetCrossProcessMaps(
     //
     // Find section and take a reference
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Tracker->SectionLock);
+    WkdAcquirePushLockShared(&Tracker->SectionLock);
 
     entry = SecpFindEntryLocked(internal, SectionObject);
     if (entry != NULL) {
         SecpAddEntryRef(entry);
     }
 
-    ExReleasePushLockShared(&Tracker->SectionLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Tracker->SectionLock);
 
     if (entry == NULL) {
         SecpReleaseReference(internal);
@@ -1439,8 +1412,7 @@ SecGetCrossProcessMaps(
     //
     // Copy map data under MapListLock (push lock, not spin lock)
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&entry->MapListLock);
+    WkdAcquirePushLockShared(&entry->MapListLock);
 
     for (mapListEntry = entry->MapList.Flink;
          mapListEntry != &entry->MapList && count < MaxMaps;
@@ -1454,8 +1426,7 @@ SecGetCrossProcessMaps(
         }
     }
 
-    ExReleasePushLockShared(&entry->MapListLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&entry->MapListLock);
 
     *MapCount = count;
 
@@ -1492,16 +1463,14 @@ SecIsCrossProcessMapped(
         return STATUS_DEVICE_NOT_READY;
     }
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Tracker->SectionLock);
+    WkdAcquirePushLockShared(&Tracker->SectionLock);
 
     entry = SecpFindEntryLocked(internal, SectionObject);
     if (entry != NULL) {
         SecpAddEntryRef(entry);
     }
 
-    ExReleasePushLockShared(&Tracker->SectionLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Tracker->SectionLock);
 
     if (entry == NULL) {
         SecpReleaseReference(internal);
@@ -1546,8 +1515,7 @@ SecRegisterCreateCallback(
 
     internal = CONTAINING_RECORD(Tracker, SEC_TRACKER_INTERNAL, Public);
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&internal->CallbackLock);
+    WkdAcquirePushLockExclusive(&internal->CallbackLock);
 
     for (i = 0; i < SEC_MAX_CALLBACKS; i++) {
         if (!internal->CreateCallbacks[i].InUse) {
@@ -1560,8 +1528,7 @@ SecRegisterCreateCallback(
         }
     }
 
-    ExReleasePushLockExclusive(&internal->CallbackLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&internal->CallbackLock);
 
     return status;
 }
@@ -1588,8 +1555,7 @@ SecRegisterMapCallback(
 
     internal = CONTAINING_RECORD(Tracker, SEC_TRACKER_INTERNAL, Public);
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&internal->CallbackLock);
+    WkdAcquirePushLockExclusive(&internal->CallbackLock);
 
     for (i = 0; i < SEC_MAX_CALLBACKS; i++) {
         if (!internal->MapCallbacks[i].InUse) {
@@ -1602,8 +1568,7 @@ SecRegisterMapCallback(
         }
     }
 
-    ExReleasePushLockExclusive(&internal->CallbackLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&internal->CallbackLock);
 
     return status;
 }
@@ -1639,15 +1604,13 @@ SecUnregisterCallback(
         return STATUS_INVALID_PARAMETER;
     }
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&internal->CallbackLock);
+    WkdAcquirePushLockExclusive(&internal->CallbackLock);
 
     callbackEntry->InUse = FALSE;
     callbackEntry->CreateCallback = NULL;
     callbackEntry->Context = NULL;
 
-    ExReleasePushLockExclusive(&internal->CallbackLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&internal->CallbackLock);
 
     return STATUS_SUCCESS;
 }
@@ -1667,8 +1630,7 @@ SecUnregisterAllCallbacks(
 
     internal = CONTAINING_RECORD(Tracker, SEC_TRACKER_INTERNAL, Public);
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&internal->CallbackLock);
+    WkdAcquirePushLockExclusive(&internal->CallbackLock);
 
     for (i = 0; i < SEC_MAX_CALLBACKS; i++) {
         internal->CreateCallbacks[i].InUse = FALSE;
@@ -1680,8 +1642,7 @@ SecUnregisterAllCallbacks(
         internal->MapCallbacks[i].Context = NULL;
     }
 
-    ExReleasePushLockExclusive(&internal->CallbackLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&internal->CallbackLock);
 }
 
 // ============================================================================
@@ -1846,8 +1807,7 @@ SecpCleanupTimerCallback(
     do {
         staleCount = 0;
 
-        KeEnterCriticalRegion();
-        ExAcquirePushLockExclusive(&tracker->SectionLock);
+        WkdAcquirePushLockExclusive(&tracker->SectionLock);
 
         for (listEntry = tracker->SectionList.Flink;
              listEntry != &tracker->SectionList && staleCount < ARRAYSIZE(staleEntries);
@@ -1865,8 +1825,7 @@ SecpCleanupTimerCallback(
             }
         }
 
-        ExReleasePushLockExclusive(&tracker->SectionLock);
-        KeLeaveCriticalRegion();
+        WkdReleasePushLockExclusive(&tracker->SectionLock);
 
         for (i = 0; i < staleCount; i++) {
             SecpReleaseEntry(staleEntries[i]);
@@ -1890,7 +1849,7 @@ SecpAllocateEntry(
         return NULL;
     }
 
-    return (PSECTION_ENTRY)ExAllocateFromNPagedLookasideList(&Tracker->EntryLookaside);
+    return (PSECTION_ENTRY)ExAllocateFromNPagedLookasideList(&Tracker->Lookaside);
 }
 
 /**
@@ -1932,7 +1891,7 @@ SecpFreeEntryToPool(
     )
 {
     if (Tracker->LookasideInitialized && Entry != NULL) {
-        ExFreeToNPagedLookasideList(&Tracker->EntryLookaside, Entry);
+        ExFreeToNPagedLookasideList(&Tracker->Lookaside, Entry);
     }
 }
 
@@ -2518,8 +2477,7 @@ SecpInvokeCreateCallbacks(
 
     SecpFillSectionInfo(Entry, &info);
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Tracker->CallbackLock);
+    WkdAcquirePushLockShared(&Tracker->CallbackLock);
 
     for (i = 0; i < SEC_MAX_CALLBACKS; i++) {
         if (Tracker->CreateCallbacks[i].InUse &&
@@ -2541,8 +2499,7 @@ SecpInvokeCreateCallbacks(
         }
     }
 
-    ExReleasePushLockShared(&Tracker->CallbackLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Tracker->CallbackLock);
 }
 
 static VOID
@@ -2559,8 +2516,7 @@ SecpInvokeMapCallbacks(
     SecpFillSectionInfo(Entry, &sectionInfo);
     SecpFillMapInfo(MapEntry, &mapInfo);
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Tracker->CallbackLock);
+    WkdAcquirePushLockShared(&Tracker->CallbackLock);
 
     for (i = 0; i < SEC_MAX_CALLBACKS; i++) {
         if (Tracker->MapCallbacks[i].InUse &&
@@ -2583,8 +2539,7 @@ SecpInvokeMapCallbacks(
         }
     }
 
-    ExReleasePushLockShared(&Tracker->CallbackLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Tracker->CallbackLock);
 }
 
 // ============================================================================

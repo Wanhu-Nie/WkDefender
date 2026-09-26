@@ -1,6 +1,7 @@
 ﻿#include "ProcessMonitor.h"
 #include "../Common/HashMap.h"
 #include "../Common/Utils.h"
+#include "../Include/FileUtils.h"            /* CoNormalizeDosPath（2026-09-23 迁移至 FileUtils.c） */
 #include "../Common/ExportParser.h"
 #include "../Memory/MemoryRegion.h"
 #include "../AnalysisEngine/AnalysisEngine.h"
@@ -11,7 +12,8 @@
 #include "../Notification/NotificationManager.h"
 #include "../Notification/AlpcService.h"
 #include "../Notification/MessageSync.h"
-#include "../Common/Exempts/Exempts.h"
+#include "../Include/Exempts.h"
+#include "../Include/FileSystem.h"   /* FsCreateWkdFileContextLazy 等公共声明面 */
 
 /*************************************************/
 /*                  内部函数声明                  */
@@ -483,7 +485,7 @@ PspCreateProcessContextInternal(
     WkdProcess->SecurityContext->PplProtection =
         pfnPsGetProcessProtection(WkdProcess->Core.EProcess); 
 
-    /* Phase 2: 排除判决（统一单一排除入口 CoEvaluateProcessExemption） */
+    /* Phase 2: 排除判决（统一单一排除入口 CoExemptProcessEvaluation） */
     {
         BOOLEAN isExempted = FALSE;
         EXEMPT_REASON reason;
@@ -491,7 +493,7 @@ PspCreateProcessContextInternal(
 
         /*
          * TrustedPID 播种：进程创建时先判定路径/进程名/父继承排除，
-         * 命中写位图（供热路径 ExemptsIsProcessTrusted 消费）。
+         * 命中写位图（供热路径 ExtShouldTrutProcess 消费）。
          */
         CoExemptCreatedProcess(
             WkdProcess->Core.ProcessId,
@@ -500,7 +502,7 @@ PspCreateProcessContextInternal(
             &isExempted);
         if (isExempted) WkdProcess->SecurityFlags.Trusted = TRUE;
 
-        // verdict = CoEvaluateProcessExemption(WkdProcess, &reason);
+        // verdict = CoExemptProcessEvaluation(WkdProcess, &reason);
 
         //if (verdict == ExemptVerdict_Trusted) {
         //    /* 完全可信 — 标记 Trusted 供自保护/镜像加载免检 */
@@ -596,8 +598,8 @@ PspCreateProcessContext(
     /* Phase 2: 解析字符串字段（非致命——失败时保留 NULL）*/
     {
         if (CoCheckUnicodeStringValidity(CreateInfo->ImageFileName)) {
-            CoNormalizeDosPath((PUNICODE_STRING)CreateInfo->ImageFileName,
-                &wkdProcess->Core.ImagePath);
+            CoNormalizeDosPath(&wkdProcess->Core.ImagePath,
+                (PUNICODE_STRING)CreateInfo->ImageFileName);
         }
         
         if (CoCheckUnicodeStringValidity(CreateInfo->CommandLine)) {
@@ -1152,6 +1154,59 @@ Cleanup:
 // 销毁进程对象
 //
 // 此时可以直接无锁访问，因为没有任何线程持有进程对象(RefCount=0)!!!
+VOID
+WkdDestroyFileContext(
+    _In_ PWKD_PROCESS WkdProcess
+    )
+/*++
+Routine Description:
+    文件行为上下文统一销毁（PspDestroyProcess 调用，2026-10 自 PostWrite
+    私有 ProcessActivity 静态槽迁入后的统一回收点）。
+
+    CAS 摘下 WKD_PROCESS.FileContext（保证与挂载方 InterlockedCompare-
+    ExchangePointer 发布的单次交接）→ 清空唯一文件链表（逐节点 ExFreePool）
+    → 释放上下文载荷。NULL 合法（无写事件的进程无上下文，纯惰性范式）。
+
+Arguments:
+    WkdProcess - 目标进程对象（调用方持 RefCount >= 1，并发使用者已退出）。
+
+Return Value:
+    无。
+--*/
+{
+    PWKD_FILE_CONTEXT fileContext;
+    PWKD_FILE_TRACKER node;
+    KIRQL oldIrql;
+
+    if (!WkdProcess) {
+        return;
+    }
+
+    /* CAS 摘下：单向 NULL->指针挂载的镜像操作，销毁恰好一次 */
+    fileContext = InterlockedExchangePointer(
+        (PVOID volatile *)&WkdProcess->FileContext,
+        NULL);
+    if (!fileContext) {
+        return;
+    }
+
+    /* 清空唯一文件链表：进程引用已归零至销毁，无并发使用者；
+     * 排他锁为防御性（未来新增持引用并发路径时仍安全）。
+     * ExFreePool <= DISPATCH_LEVEL 合法，PushLock 排他域无碍。 */
+    WkdAcquirePushLockExclusive(&fileContext->Lock);
+    while (!IsListEmpty(&fileContext->TrackedFileList)) {
+        node = (PWKD_FILE_TRACKER)RemoveHeadList(&fileContext->TrackedFileList);
+        ExFreePoolWithTag(node, 'filT');
+    }
+    WkdReleasePushLockExclusive(&fileContext->Lock);
+
+    /* 2026-10 备份全局化：FBE 清场段已撤——备份条目生命周期与进程脱钩
+     *（权威源 WkdFileSystemEngine.FileBackup：全局 HashMap + LRU），
+     * 进程销毁只回收画像与唯一文件链（含 BackedUp 档案位随节点释放）。 */
+
+    ExFreePoolWithTag(fileContext, 'filC');
+}
+
 //
 _Use_decl_annotations_
 static
@@ -1197,7 +1252,7 @@ PspDestroyProcess(
         ExFreePoolWithTag(WkdProcess->SecurityContext, 'secC');
     }
 
-    /* 2026-08-10 恢复：Common\Exempts 重新引入，TrustedPID 位图清理复原 */
+    /* 2026-08-10 恢复：Exempts 重新引入，TrustedPID 位图清理复原 */
     /* 清理 TrustedPID（独立于分析上下文，进程退出必须清理位图） */
     ExemptsOnProcessTerminate(WkdProcess->Core.ProcessId);
 
@@ -1225,6 +1280,11 @@ PspDestroyProcess(
      * 必须在释放 WKD_PROCESS 之前调用（MemoryRegionContext 指向独立池块，
      * 内部遍历释放事件轨 + 快照轨区域节点，随后释放上下文载荷）。 */
     WkdDestroyMemoryRegionContext(WkdProcess);
+
+    /* 清理文件行为上下文（2026-10：纯惰性指针载荷统一销毁，同构范式；
+     * PostWrite 首写事件 CAS 挂载，此处 CAS 摘下 + 逐节点释放链表）。
+     * 必须在释放 WKD_PROCESS 之前调用。 */
+    WkdDestroyFileContext(WkdProcess);
 
     ObfDereferenceObject(WkdProcess->Core.EProcess);
     ExFreePoolWithTag(WkdProcess, 'proc');
@@ -1292,7 +1352,7 @@ PmpCreateExistingProcess(
             rawPath = &ProcessInfo->ImageName;
         }
 
-        status = CoNormalizeDosPath(rawPath, &wkdProcess->Core.ImagePath);
+        status = CoNormalizeDosPath(&wkdProcess->Core.ImagePath, rawPath);
         if (!NT_SUCCESS(status)) goto Cleanup;
 
         /* 获取命令行（非致命——失败时保留 NULL，后续仍可分析） */

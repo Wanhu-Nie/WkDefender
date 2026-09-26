@@ -7,7 +7,7 @@
 #include <ntifs.h>
 #include <ntddstor.h>
 #include <ntstrsafe.h>
-#include "FileSystem.h"   /* 内部私有头（2026-09-13 重构）：include 公共头 + 内部结构 */
+#include "FileSystemInternal.h"   /* 内部私有头（2026-10 头重构更名）：include 公共头 + 内部接口 */
 #include "../Notification/NotificationManager.h"   /* 阻断事件上送：WkdMessage_FileBlocked（2026-10） */
 
 /*++
@@ -49,42 +49,12 @@
 #pragma warning(disable: 4100)  /* unreferenced formal parameter */
 
 /**************************************************/
-/*                      私有类型                   */
-/**************************************************/
-
-typedef struct _WKD_UDC_STATE {
-
-    /* 生命周期 */
-    volatile LONG       State;          /* 0=uninit, 1=init, 2=ready, 3=shutdown */
-    EX_RUNDOWN_REF      RundownRef;
-
-    /* 设备规则 */
-    LIST_ENTRY          WhitelistHead;
-    LIST_ENTRY          BlacklistHead;
-    EX_PUSH_LOCK        RulesLock;
-    volatile LONG       WhitelistCount;
-    volatile LONG       BlacklistCount;
-    volatile LONG       NextRuleId;
-
-    /* 已追踪卷 */
-    LIST_ENTRY          VolumeListHead;
-    EX_PUSH_LOCK        VolumeLock;
-    volatile LONG       VolumeCount;
-
-    /* 配置与统计 */
-    WKD_UDC_CONFIG      Config;
-    WKD_UDC_STATISTICS  Stats;
-
-    /* 卷分配器 */
-    NPAGED_LOOKASIDE_LIST VolumeLookaside;
-
-} WKD_UDC_STATE, *PWKD_UDC_STATE;
-
-/**************************************************/
 /*                      全局状态                   */
+/*  2026-10 FS_ENGINE 聚合：类型 WKD_UDC_STATE 已  */
+/*  上移内部私有头九分区；本文件经宏别名收口。      */
 /**************************************************/
 
-static WKD_UDC_STATE g_WkdUdcState;
+#define g_WkdUdcState  WkdFileSystemEngine.Udc
 
 /**************************************************/
 /*                      常量定义                   */
@@ -226,16 +196,21 @@ WkdUdcInitialize(
     ExInitializePushLock(&g_WkdUdcState.VolumeLock);
     g_WkdUdcState.VolumeCount = 0;
 
-    /* WKD_UDC-5：NPagedPool 自 Win8+ 已不可执行，lookaside Flags 用 0 */
-    ExInitializeNPagedLookasideList(
-        &g_WkdUdcState.VolumeLookaside,
-        NULL,
-        NULL,
-        0,
-        sizeof(WKD_UDC_TRACKED_VOLUME),
-        WKD_UDC_DEVICE_POOL_TAG,
-        0
-        );
+    /* 2026-09-22 统一基建（Include\Common\Lookaside.h）：
+     * 原 Flags=0 注释（WKD_UDC-5：NPagedPool 自 Win8+ 已不可执行）语义由
+     * CoInitializeLookaside 的 POOL_NX_ALLOCATION 继承；depth=0 系统默认不变。 */
+    {
+        NTSTATUS LookasideStatus = CoInitializeLookaside(
+            &g_WkdUdcState.VolumeLookaside,
+            sizeof(WKD_UDC_TRACKED_VOLUME),
+            WKD_UDC_DEVICE_POOL_TAG,
+            WkdLookasideNonPaged
+            );
+
+        if (!NT_SUCCESS(LookasideStatus)) {
+            return LookasideStatus;
+        }
+    }
 
     /* 默认配置：Audit 模式 */
     g_WkdUdcState.Config.DefaultPolicy = WkdUdcPolicy_Audit;
@@ -244,7 +219,7 @@ WkdUdcInitialize(
     g_WkdUdcState.Config.EnableAuditLogging = TRUE;
     g_WkdUdcState.Config.Enabled = TRUE;
 
-    RtlZeroMemory(&g_WkdUdcState.Stats, sizeof(WKD_UDC_STATISTICS));
+    RtlZeroMemory(&g_WkdUdcState.Statistics, sizeof(WKD_UDC_STATISTICS));
 
     InterlockedExchange(&g_WkdUdcState.State, 2);
 
@@ -283,7 +258,7 @@ WkdUdcShutdown(
         listEntry = RemoveHeadList(&g_WkdUdcState.VolumeListHead);
         PWKD_UDC_TRACKED_VOLUME volume = CONTAINING_RECORD(
             listEntry, WKD_UDC_TRACKED_VOLUME, Link);
-        ExFreeToNPagedLookasideList(&g_WkdUdcState.VolumeLookaside, volume);
+        WkdLookasideFree(&g_WkdUdcState.VolumeLookaside, volume);
     }
     FltReleasePushLock(&g_WkdUdcState.VolumeLock);
 
@@ -303,7 +278,7 @@ WkdUdcShutdown(
     }
     FltReleasePushLock(&g_WkdUdcState.RulesLock);
 
-    ExDeleteNPagedLookasideList(&g_WkdUdcState.VolumeLookaside);
+    CoDeleteLookaside(&g_WkdUdcState.VolumeLookaside);
     /* ExDeletePushLock 并非有效内核 API（wdm.h 无此声明）。EX_PUSH_LOCK
      * 是内存内原语，无需清理——置零即可（对齐其余 EX_PUSH_LOCK 使用点）。
      * 原：ExDeletePushLock(&g_WkdUdcState.RulesLock);
@@ -314,9 +289,9 @@ WkdUdcShutdown(
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
                "[WkDefender/UDC] Shutdown complete. "
                "Mounts=%lld, WritesBlocked=%lld, AutorunBlocked=%lld\n",
-               g_WkdUdcState.Stats.VolumeMounts,
-               g_WkdUdcState.Stats.WritesBlocked,
-               g_WkdUdcState.Stats.AutorunBlocked);
+               g_WkdUdcState.Statistics.VolumeMounts,
+               g_WkdUdcState.Statistics.WritesBlocked,
+               g_WkdUdcState.Statistics.AutorunBlocked);
 }
 
 /**************************************************/
@@ -353,7 +328,7 @@ WkdUdcCheckVolumePolicy(
         return TRUE;
     }
 
-    InterlockedIncrement64(&g_WkdUdcState.Stats.PolicyChecks);
+    InterlockedIncrement64(&g_WkdUdcState.Statistics.PolicyChecks);
 
     /* 仅可移除卷才进入策略判定 */
     if (!WkdUdcIsRemovableVolume(FltObjects)) {
@@ -387,7 +362,7 @@ WkdUdcCheckVolumePolicy(
         );
 
     if (*Policy == WkdUdcPolicy_Block) {
-        InterlockedIncrement64(&g_WkdUdcState.Stats.VolumeAttachRejected);
+        InterlockedIncrement64(&g_WkdUdcState.Statistics.VolumeAttachRejected);
 
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
                    "[WkDefender/UDC] BLOCKED removable volume attachment "
@@ -441,11 +416,11 @@ WkdUdcIsWriteBlocked(
 
         if (volume->EffectivePolicy == WkdUdcPolicy_ReadOnly) {
             InterlockedIncrement(&volume->WriteBlocked);
-            InterlockedIncrement64(&g_WkdUdcState.Stats.WritesBlocked);
+            InterlockedIncrement64(&g_WkdUdcState.Statistics.WritesBlocked);
             blocked = TRUE;
             submitWriteBlockedEvent = TRUE;
         } else if (volume->EffectivePolicy == WkdUdcPolicy_Audit) {
-            InterlockedIncrement64(&g_WkdUdcState.Stats.WritesAllowed);
+            InterlockedIncrement64(&g_WkdUdcState.Statistics.WritesAllowed);
         }
     }
 
@@ -559,8 +534,8 @@ WkdUdcCheckAutorun(
         fileNameOnly.MaximumLength = fileNameOnly.Length;
 
         if (RtlEqualUnicodeString(&fileNameOnly, &g_WkdAutorunFileName, TRUE)) {
-            InterlockedIncrement64(&g_WkdUdcState.Stats.AutorunDetected);
-            InterlockedIncrement64(&g_WkdUdcState.Stats.AutorunBlocked);
+            InterlockedIncrement64(&g_WkdUdcState.Statistics.AutorunDetected);
+            InterlockedIncrement64(&g_WkdUdcState.Statistics.AutorunBlocked);
             InterlockedIncrement(&volume->FilesAccessed);
 
             DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
@@ -656,7 +631,7 @@ WkdUdcNotifyVolumeMount(
         return;
     }
 
-    volume = (PWKD_UDC_TRACKED_VOLUME)ExAllocateFromNPagedLookasideList(
+    volume = (PWKD_UDC_TRACKED_VOLUME)CoAllocateLookaside(
         &g_WkdUdcState.VolumeLookaside);
 
     if (volume == NULL) {
@@ -719,7 +694,7 @@ WkdUdcNotifyVolumeMount(
         WkdUdcFindVolumeUnlocked(FltObjects->Instance) != NULL) {
 
         FltReleasePushLock(&g_WkdUdcState.VolumeLock);
-        ExFreeToNPagedLookasideList(&g_WkdUdcState.VolumeLookaside, volume);
+        WkdLookasideFree(&g_WkdUdcState.VolumeLookaside, volume);
         WkdUdcLeaveOperation();
         return;
     }
@@ -728,7 +703,7 @@ WkdUdcNotifyVolumeMount(
     InterlockedIncrement(&g_WkdUdcState.VolumeCount);
     FltReleasePushLock(&g_WkdUdcState.VolumeLock);
 
-    InterlockedIncrement64(&g_WkdUdcState.Stats.VolumeMounts);
+    InterlockedIncrement64(&g_WkdUdcState.Statistics.VolumeMounts);
 
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
                "[WkDefender/UDC] Removable volume mounted: %wZ "
@@ -771,7 +746,7 @@ WkdUdcNotifyVolumeDismount(
             InterlockedDecrement(&g_WkdUdcState.VolumeCount);
             FltReleasePushLock(&g_WkdUdcState.VolumeLock);
 
-            InterlockedIncrement64(&g_WkdUdcState.Stats.VolumeDismounts);
+            InterlockedIncrement64(&g_WkdUdcState.Statistics.VolumeDismounts);
 
             DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
                        "[WkDefender/UDC] Removable volume dismounted: %wZ "
@@ -780,7 +755,7 @@ WkdUdcNotifyVolumeDismount(
                        volume->WriteAttempts,
                        volume->WriteBlocked);
 
-            ExFreeToNPagedLookasideList(&g_WkdUdcState.VolumeLookaside, volume);
+            WkdLookasideFree(&g_WkdUdcState.VolumeLookaside, volume);
             WkdUdcLeaveOperation();
             return;
         }
@@ -1100,21 +1075,21 @@ WkdUdcGetStatistics(
     }
 
     Statistics->VolumeMounts =
-        InterlockedCompareExchange64(&g_WkdUdcState.Stats.VolumeMounts, 0, 0);
+        InterlockedCompareExchange64(&g_WkdUdcState.Statistics.VolumeMounts, 0, 0);
     Statistics->VolumeDismounts =
-        InterlockedCompareExchange64(&g_WkdUdcState.Stats.VolumeDismounts, 0, 0);
+        InterlockedCompareExchange64(&g_WkdUdcState.Statistics.VolumeDismounts, 0, 0);
     Statistics->WritesBlocked =
-        InterlockedCompareExchange64(&g_WkdUdcState.Stats.WritesBlocked, 0, 0);
+        InterlockedCompareExchange64(&g_WkdUdcState.Statistics.WritesBlocked, 0, 0);
     Statistics->WritesAllowed =
-        InterlockedCompareExchange64(&g_WkdUdcState.Stats.WritesAllowed, 0, 0);
+        InterlockedCompareExchange64(&g_WkdUdcState.Statistics.WritesAllowed, 0, 0);
     Statistics->VolumeAttachRejected =
-        InterlockedCompareExchange64(&g_WkdUdcState.Stats.VolumeAttachRejected, 0, 0);
+        InterlockedCompareExchange64(&g_WkdUdcState.Statistics.VolumeAttachRejected, 0, 0);
     Statistics->AutorunDetected =
-        InterlockedCompareExchange64(&g_WkdUdcState.Stats.AutorunDetected, 0, 0);
+        InterlockedCompareExchange64(&g_WkdUdcState.Statistics.AutorunDetected, 0, 0);
     Statistics->AutorunBlocked =
-        InterlockedCompareExchange64(&g_WkdUdcState.Stats.AutorunBlocked, 0, 0);
+        InterlockedCompareExchange64(&g_WkdUdcState.Statistics.AutorunBlocked, 0, 0);
     Statistics->PolicyChecks =
-        InterlockedCompareExchange64(&g_WkdUdcState.Stats.PolicyChecks, 0, 0);
+        InterlockedCompareExchange64(&g_WkdUdcState.Statistics.PolicyChecks, 0, 0);
 }
 
 /**************************************************/

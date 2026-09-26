@@ -50,7 +50,7 @@
 //   - ShadowStrikeLookasideInit / Cleanup / Allocate / Free → Common/Lookaside.h 的
 //     CoInitializeLookaside / CoDeleteLookaside / CoAllocateLookaside / WkdLookasideFree
 //     （WKD_LOOKASIDE 代替 SS 的 SHADOWSTRIKE_LOOKASIDE 封装；SS 原 .Initialized
-//      检测改用显式 BOOLEAN LookasideInitialized，对齐 FileSystem/PostCreateContext.c 惯例；
+//      检测改用显式 BOOLEAN LookasideInitialized，对齐 FileSystem/PostCreate.c 惯例；
 //      原深度参数 ROP_GADGET_LOOKASIDE_DEPTH 由 Co 封装内部固定为系统默认，常量已删除）；
 //   - ShadowStrikeIsKernelAddress → Address >= MmSystemRangeStart（保留 SS 原语义；
 //     WkD 其它模块另有 MM_HIGHEST_USER_ADDRESS 惯例，此处忠实迁移不做改写）；
@@ -58,7 +58,8 @@
 //   - ShadowStrikeSecureFree → RtlSecureZeroMemory + ExFreePoolWithTag（PASSIVE 路径全量擦除）；
 //   - SS 最大分配尺寸常量 → ROP_MAX_MODULE_SIZE（本地常量，256MB）。
 //   未改动：ROP/JOP 检测算法本体与公共 API 签名（ROPDetector.h 原样保留）。
-#include "../Common/Lookaside.h"
+#include "../Common/Utils.h"   /* WkdAcquirePushLock* 推锁封装 */
+#include "../Include/Common/Lookaside.h"
 #include <ntimage.h>
 
 // ============================================================================
@@ -762,8 +763,7 @@ Arguments:
     //
     // Free all gadgets
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Detector->GadgetLock);
+    WkdAcquirePushLockExclusive(&Detector->GadgetLock);
 
     while (!IsListEmpty(&Detector->GadgetList)) {
         entry = RemoveHeadList(&Detector->GadgetList);
@@ -772,14 +772,12 @@ Arguments:
         RoppFreeGadget(internalDetector, gadget);
     }
 
-    ExReleasePushLockExclusive(&Detector->GadgetLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Detector->GadgetLock);
 
     //
     // Free scanned modules list
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Detector->ModuleLock);
+    WkdAcquirePushLockExclusive(&Detector->ModuleLock);
 
     while (!IsListEmpty(&Detector->ScannedModules)) {
         entry = RemoveHeadList(&Detector->ScannedModules);
@@ -791,14 +789,12 @@ Arguments:
         ExFreePoolWithTag(module, ROP_POOL_TAG_CONTEXT);
     }
 
-    ExReleasePushLockExclusive(&Detector->ModuleLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Detector->ModuleLock);
 
     //
     // Free callbacks
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&internalDetector->CallbackLock);
+    WkdAcquirePushLockExclusive(&internalDetector->CallbackLock);
 
     while (!IsListEmpty(&internalDetector->CallbackList)) {
         entry = RemoveHeadList(&internalDetector->CallbackList);
@@ -806,8 +802,7 @@ Arguments:
         ExFreePoolWithTag(callback, ROP_POOL_TAG_CONTEXT);
     }
 
-    ExReleasePushLockExclusive(&internalDetector->CallbackLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&internalDetector->CallbackLock);
 
     //
     // Cleanup lookaside list
@@ -1015,11 +1010,9 @@ ScanComplete:
     KeQuerySystemTime(&moduleEntry->ScanTime);
     moduleEntry->ModuleHash = RoppHashAddress(ModuleBase);
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Detector->ModuleLock);
+    WkdAcquirePushLockExclusive(&Detector->ModuleLock);
     InsertTailList(&Detector->ScannedModules, &moduleEntry->ListEntry);
-    ExReleasePushLockExclusive(&Detector->ModuleLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Detector->ModuleLock);
 
     InterlockedAdd64(&Detector->Stats.GadgetsIndexed, gadgetCount);
 
@@ -1097,15 +1090,13 @@ Routine Description:
     //
     hashBucket = RoppHashAddress(Address) % ROP_GADGET_HASH_BUCKETS;
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Detector->GadgetLock);
+    WkdAcquirePushLockExclusive(&Detector->GadgetLock);
 
     InsertTailList(&Detector->GadgetList, &gadget->ListEntry);
     InsertTailList(&Detector->GadgetHash[hashBucket], &gadget->HashEntry);
     InterlockedIncrement(&Detector->GadgetCount);
 
-    ExReleasePushLockExclusive(&Detector->GadgetLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Detector->GadgetLock);
 
     RoppReleaseRundown(Detector);
     return STATUS_SUCCESS;
@@ -1156,8 +1147,7 @@ Return Value:
 
     hashBucket = RoppHashAddress(Address) % ROP_GADGET_HASH_BUCKETS;
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Detector->GadgetLock);
+    WkdAcquirePushLockShared(&Detector->GadgetLock);
 
     for (entry = Detector->GadgetHash[hashBucket].Flink;
          entry != &Detector->GadgetHash[hashBucket];
@@ -1176,8 +1166,7 @@ Return Value:
         }
     }
 
-    ExReleasePushLockShared(&Detector->GadgetLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Detector->GadgetLock);
 
     return status;
 }
@@ -1677,16 +1666,14 @@ Routine Description:
     InterlockedExchange(&callbackEntry->Active, TRUE);
     ExInitializeRundownProtection(&callbackEntry->RundownRef);
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&internalDetector->CallbackLock);
+    WkdAcquirePushLockExclusive(&internalDetector->CallbackLock);
 
     //
     // Quota check INSIDE lock to prevent TOCTOU race where two threads
     // both pass the check and both insert, exceeding ROP_MAX_CALLBACKS.
     //
     if (internalDetector->CallbackCount >= ROP_MAX_CALLBACKS) {
-        ExReleasePushLockExclusive(&internalDetector->CallbackLock);
-        KeLeaveCriticalRegion();
+        WkdReleasePushLockExclusive(&internalDetector->CallbackLock);
         ExFreePoolWithTag(callbackEntry, ROP_POOL_TAG_CONTEXT);
         RoppReleaseRundown(Detector);
         return STATUS_QUOTA_EXCEEDED;
@@ -1695,8 +1682,7 @@ Routine Description:
     InsertTailList(&internalDetector->CallbackList, &callbackEntry->ListEntry);
     InterlockedIncrement(&internalDetector->CallbackCount);
 
-    ExReleasePushLockExclusive(&internalDetector->CallbackLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&internalDetector->CallbackLock);
 
     RoppReleaseRundown(Detector);
     return STATUS_SUCCESS;
@@ -1731,8 +1717,7 @@ Routine Description:
         return;
     }
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&internalDetector->CallbackLock);
+    WkdAcquirePushLockExclusive(&internalDetector->CallbackLock);
 
     for (entry = internalDetector->CallbackList.Flink;
          entry != &internalDetector->CallbackList;
@@ -1752,8 +1737,7 @@ Routine Description:
         }
     }
 
-    ExReleasePushLockExclusive(&internalDetector->CallbackLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&internalDetector->CallbackLock);
 
     if (foundEntry != NULL) {
         //
@@ -1801,16 +1785,13 @@ Routine Description:
     // Individual reads are atomic on x64 but without a lock the values
     // can be from different points in time relative to each other.
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Detector->GadgetLock);
+    WkdAcquirePushLockShared(&Detector->GadgetLock);
     Stats->GadgetCount = (ULONG)Detector->GadgetCount;
     Stats->StacksAnalyzed = Detector->Stats.StacksAnalyzed;
     Stats->ChainsDetected = Detector->Stats.ChainsDetected;
-    ExReleasePushLockShared(&Detector->GadgetLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Detector->GadgetLock);
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Detector->ModuleLock);
+    WkdAcquirePushLockShared(&Detector->ModuleLock);
 
     for (entry = Detector->ScannedModules.Flink;
          entry != &Detector->ScannedModules;
@@ -1818,8 +1799,7 @@ Routine Description:
         moduleCount++;
     }
 
-    ExReleasePushLockShared(&Detector->ModuleLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Detector->ModuleLock);
 
     Stats->ModulesScanned = moduleCount;
 
@@ -2053,8 +2033,7 @@ Routine Description:
     PROP_SCANNED_MODULE module;
     BOOLEAN found = FALSE;
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Detector->ModuleLock);
+    WkdAcquirePushLockShared(&Detector->ModuleLock);
 
     for (entry = Detector->ScannedModules.Flink;
          entry != &Detector->ScannedModules;
@@ -2067,8 +2046,7 @@ Routine Description:
         }
     }
 
-    ExReleasePushLockShared(&Detector->ModuleLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Detector->ModuleLock);
 
     return found;
 }
@@ -3371,8 +3349,7 @@ Routine Description:
     PLIST_ENTRY entry;
     PROP_CALLBACK_ENTRY callbackEntry;
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Detector->CallbackLock);
+    WkdAcquirePushLockShared(&Detector->CallbackLock);
 
     for (entry = Detector->CallbackList.Flink;
          entry != &Detector->CallbackList;
@@ -3399,8 +3376,7 @@ Routine Description:
         }
     }
 
-    ExReleasePushLockShared(&Detector->CallbackLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Detector->CallbackLock);
 }
 
 

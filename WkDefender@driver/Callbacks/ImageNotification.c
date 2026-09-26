@@ -33,6 +33,7 @@
 #include "../AnalysisEngine/IocAppControl.h"
 #include "../Common/PeParser.h"
 #include "../Common/Utils.h"
+#include "../Include/FileUtils.h"            /* CoNormalizeDosPath（2026-09-23 迁移至 FileUtils.c） */
 #include "../Common/ExportParser.h"
 #include <ntimage.h>
 #include <ntstrsafe.h>
@@ -149,7 +150,7 @@ ImgpIsWhitelistedPath(
         return FALSE;
     }
 
-    status = CoNormalizeDosPath((PUNICODE_STRING)FullImageName, &norm);
+    status = CoNormalizeDosPath(&norm, (PUNICODE_STRING)FullImageName);
     if (!NT_SUCCESS(status) || norm == NULL || norm->Buffer == NULL || norm->Length == 0) {
         goto Done;
     }
@@ -169,7 +170,7 @@ ImgpIsWhitelistedPath(
         len -= 1;
     }
 
-    for (ULONG i = 0; i < RTL_NUMBER_OF(g_WkdImgWhitelistPrefixes); i++) {
+    for (ULONG i = 0; i < ARRAYSIZE(g_WkdImgWhitelistPrefixes); i++) {
         if (ImgpMatchComponentPrefix(p, len, g_WkdImgWhitelistPrefixes[i])) {
             hit = TRUE;
             break;
@@ -442,7 +443,7 @@ CbImageNotifyCallback(
     
     if (FullImageName) {
         /* 将镜像路径标准化为Dos路径 */
-        status = CoNormalizeDosPath(FullImageName, &normalizedImagePath);
+        status = CoNormalizeDosPath(&normalizedImagePath, FullImageName);
         if (!NT_SUCCESS(status)) { DbgBreakPoint(); return; } /* 发生严重错误 */
     } else {
         // 暂不支持
@@ -461,12 +462,17 @@ CbImageNotifyCallback(
         goto Cleanup;
     }
 
-    /* 查重或创建全局镜像对象（仅首见解析 PE；返回带调用者 pin） */
+    /* 查重或创建全局镜像对象（仅首见解析 PE；返回带调用者 pin）
+     * 2026-10：FileObject 自 IMAGE_INFO_EX 解出传入（FileId/LastWriteTime
+     * 强身份查询通道）；扩展信息不可用的老内核降级 NULL，身份自动退回
+     * ImageSize 比对（兼容语义）。FltObjects: LoadImage 回调无 FltMgr
+     * 上下文 → 传 NULL（null instance/FileObject）; 从 IMAGE_INFO_EX 解出
+     * FileObject 后栈上构造 FLT_RELATED_OBJECTS 载体（仅消费
+     * Instance/FileObject 两字段；const 成员声明期初始化器填充，
+     * 对齐 PspCheckModuleIdentity 的 WDK 26100 C2166 规避范式）。 */
     {
-        BOOLEAN existing;
-
         status = PsFindOrCreateModule(
-            normalizedImagePath, ImageInfo, &module, &existing);
+            normalizedImagePath, ImageInfo, NULL, &module, NULL);
         if (!NT_SUCCESS(status))  goto Cleanup;
 
         /* 将Module附加到进程上，惰性创建进程的ModuleContext */
@@ -590,7 +596,7 @@ Cleanup:
 
 _Use_decl_annotations_
 NTSTATUS
-CbInitializeImageNotify(
+CbInitializeImageNotification(
     VOID
     )
 {
@@ -600,7 +606,7 @@ CbInitializeImageNotify(
     NTSTATUS status = PsSetLoadImageNotifyRoutine(CbImageNotifyCallback);
     // if (!NT_SUCCESS(status)) {
     //     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-    //         "[WkDefender] CbInitializeImageNotify failed: 0x%X\n", status);
+    //         "[WkDefender] CbInitializeImageNotification failed: 0x%X\n", status);
     // } else {
     //     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
     //         "[WkDefender] Image load notify registered.\n");
@@ -665,7 +671,7 @@ ImgpIsCriticalBootImage(
         return FALSE;
     }
 
-    for (ULONG i = 0; i < RTL_NUMBER_OF(g_CriticalBootImages); i++) {
+    for (ULONG i = 0; i < ARRAYSIZE(g_CriticalBootImages); i++) {
         UNICODE_STRING needle;
         RtlInitUnicodeString(&needle, g_CriticalBootImages[i]);
 
@@ -1140,7 +1146,7 @@ ImgNotifyResetStatistics(
 // ============================================================================
 // [死代码][SS ImageNotify.c:591-1032 对齐] Init 状态机 + 生命周期
 // 不接入原因：wkd 子系统生命周期由 WkdEntry 统一管理，SS 自持原子状态机 +
-// EX_RUNDOWN_REF 与 wkd 初始化模型冲突。实际注册由 CbInitializeImageNotify 完成。
+// EX_RUNDOWN_REF 与 wkd 初始化模型冲突。实际注册由 CbInitializeImageNotification 完成。
 // ============================================================================
 
 // ============================================================================

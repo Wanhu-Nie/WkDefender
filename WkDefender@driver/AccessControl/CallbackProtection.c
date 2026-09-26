@@ -376,7 +376,7 @@ CpUnprotectCallback(
         return STATUS_INVALID_PARAMETER;
     }
 
-    ExAcquirePushLockExclusive(&Protection->CallbackListLock);
+    WkdAcquirePushLockExclusive(&Protection->CallbackListLock);
     {
         PLIST_ENTRY cursor;
         for (cursor = Protection->CallbackListHead.Flink;
@@ -388,7 +388,7 @@ CpUnprotectCallback(
 
             if (entry->Type == Type) {
                 RemoveEntryList(cursor);
-                ExReleasePushLockExclusive(&Protection->CallbackListLock);
+                WkdReleasePushLockExclusive(&Protection->CallbackListLock);
 
                 WkdLookasideFree(&Protection->Lookaside, entry);
                 InterlockedDecrement(&Protection->CallbacksProtected);
@@ -396,7 +396,7 @@ CpUnprotectCallback(
             }
         }
     }
-    ExReleasePushLockExclusive(&Protection->CallbackListLock);
+    WkdReleasePushLockExclusive(&Protection->CallbackListLock);
 
     return STATUS_NOT_FOUND;
 }
@@ -830,13 +830,13 @@ CpGetStatistics(
     {
         PLIST_ENTRY cursor;
         ULONG count = 0;
-        ExAcquirePushLockShared(&Protection->CallbackListLock);
+        WkdAcquirePushLockShared(&Protection->CallbackListLock);
         for (cursor = Protection->CallbackListHead.Flink;
              cursor != &Protection->CallbackListHead;
              cursor = cursor->Flink) {
             count++;
         }
-        ExReleasePushLockShared(&Protection->CallbackListLock);
+        WkdReleasePushLockShared(&Protection->CallbackListLock);
         Stats->CallbackCount = count;
     }
 

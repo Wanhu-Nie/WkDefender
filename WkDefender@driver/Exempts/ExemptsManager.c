@@ -10,7 +10,7 @@
 /*  职责：四表规则数据（路径/扩展名/进程名/PID）的    */
 /*  存储、维护（Add/Remove/Clear/统计/过期清理）与    */
 /*  查询支持。不再持有 rundown / 状态机 / 清理线程     */
-/*  （这些归 EXEMPT_ENGINE，由门面 Exempts.c 持有）。 */
+/*  （这些归 WKD_EXEMPTION_ENGINE，由门面 Exempts.c 持有）。 */
 /*                                                   */
 /*  路径规则存储于 PathHashMap（复用 Common\HashMap   */
 /*  .c，全局推锁读共享/写独占）：key = 归一化小写路径， */
@@ -20,17 +20,17 @@
 /*  原 ExemptpMatchPathPattern 的精确/递归前缀语义。  */
 /*  匹配 O(1) 哈希（扩展名/进程名）+ O(路径深度) 哈希。 */
 /*  通配规则（WILDCARD）当前不使用：保留匹配函数能力， */
-/*  CopAddExemptedPath 对 WILDCARD 标志返回              */
+/*  ExtpRegisterExemptedPath 对 WILDCARD 标志返回              */
 /*  STATUS_NOT_SUPPORTED（agent 不推送通配规则）。     */
 /**************************************************/
 
 #include "ExemptsInternal.h"
-#include "../../Common/HashMap.h"
+#include "../Common/HashMap.h"
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(PAGE, CopInitializeExemptMgr)
-#pragma alloc_text(PAGE, CopAddExemptedPath)
-#pragma alloc_text(PAGE, CoLoadDefaultExempts)
+#pragma alloc_text(PAGE, ExtpRegisterExemptedPath)
+#pragma alloc_text(PAGE, ExtSeedExemptedPaths)
 
 #endif
 
@@ -205,11 +205,10 @@ ExemptpPidDereference(
 _IRQL_requires_max_(APC_LEVEL)
 static BOOLEAN
 ExemptpMgrMatchExtension(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ PCUNICODE_STRING Extension
     )
 {
-    PEXEMPT_MANAGER Mgr = &Engine->Manager;
+    PWKD_EXEMPTION_ENGINE Mgr = &WkdExempts;
     WCHAR lowerBuf[EXEMPT_MAX_EXTENSION_LENGTH];
     UNICODE_STRING lowerKey = { 0 };
     PEXEMPT_EXTENSION_EXCLUSION entry;
@@ -281,7 +280,7 @@ ExemptpMgrFreeAllHashMapEntries(
 
 static VOID
 ExemptpMgrFreeAllPathEntries(
-    _In_ PEXEMPT_MANAGER Mgr
+    _In_ PWKD_EXEMPTION_ENGINE Mgr
     )
 {
     ExemptpMgrFreeAllHashMapEntries(&Mgr->PathHashMap);
@@ -289,7 +288,7 @@ ExemptpMgrFreeAllPathEntries(
 
 static VOID
 ExemptpMgrFreeAllExtensionEntries(
-    _In_ PEXEMPT_MANAGER Mgr
+    _In_ PWKD_EXEMPTION_ENGINE Mgr
     )
 {
     ExemptpMgrFreeAllHashMapEntries(&Mgr->ExtensionHashMap);
@@ -297,7 +296,7 @@ ExemptpMgrFreeAllExtensionEntries(
 
 static VOID
 ExemptpMgrFreeAllProcessEntries(
-    _In_ PEXEMPT_MANAGER Mgr
+    _In_ PWKD_EXEMPTION_ENGINE Mgr
     )
 {
     ExemptpMgrFreeAllHashMapEntries(&Mgr->ProcessHashMap);
@@ -305,7 +304,7 @@ ExemptpMgrFreeAllProcessEntries(
 
 static VOID
 ExemptpMgrFreeAllPidEntries(
-    _In_ PEXEMPT_MANAGER Mgr
+    _In_ PWKD_EXEMPTION_ENGINE Mgr
     )
 {
     ExemptpMgrFreeAllHashMapEntries(&Mgr->PidHashMap);
@@ -318,7 +317,7 @@ ExemptpMgrFreeAllPidEntries(
 _Use_decl_annotations_
 NTSTATUS
 CopInitializeExemptMgr(
-    _Inout_ PEXEMPT_ENGINE Engine
+    VOID
     )
 /*++
 Routine Description:
@@ -326,13 +325,13 @@ Routine Description:
     状态机/rundown/清理线程由门面 Exempts 统一管理（此处不涉及）。
 
 Arguments:
-    Engine - 子系统全局结构体（Manager 上下文位于 Engine->Manager）。
+    无。
 
 Return Value:
     STATUS_SUCCESS。
 --*/
 {
-    PEXEMPT_MANAGER Mgr = &Engine->Manager;
+    PWKD_EXEMPTION_ENGINE Mgr = &WkdExempts;
     NTSTATUS status;
 
     PAGED_CODE();
@@ -392,7 +391,7 @@ Return Value:
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID
 ExemptsMgrShutdown(
-    _Inout_ PEXEMPT_ENGINE Engine
+    VOID
     )
 /*++
 Routine Description:
@@ -400,13 +399,13 @@ Routine Description:
     调用前门面已停清理线程并排空 rundown（无在途查询/清理并发）。
 
 Arguments:
-    Engine - 子系统全局结构体。
+    无。
 
 Return Value:
     无。
 --*/
 {
-    PEXEMPT_MANAGER Mgr = &Engine->Manager;
+    PWKD_EXEMPTION_ENGINE Mgr = &WkdExempts;
 
     PAGED_CODE();
 
@@ -423,7 +422,6 @@ Return Value:
 _Use_decl_annotations_
 BOOLEAN
 CopCheckPathExempted(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ PCUNICODE_STRING FilePath,
     _In_opt_ PCUNICODE_STRING Extension
     )
@@ -432,7 +430,6 @@ Routine Description:
     查询存储仓库：路径是否命中扩展名或路径排除。
 
 Arguments:
-    Engine    - 子系统全局结构体。
     FilePath  - 文件路径，必须经过标准化为Dos风格且小写。
     Extension - 可选扩展名（先查 O(1) 扩展名哈希）。
 
@@ -440,13 +437,13 @@ Return Value:
     TRUE 排除命中。
 --*/
 {
-    PEXEMPT_MANAGER mgr;
+    PWKD_EXEMPTION_ENGINE mgr;
 
-    if (!Engine || !FilePath ||
+    if (!FilePath ||
         !FilePath->Buffer || FilePath->Length == 0) {
         return FALSE;
     }
-    mgr = &Engine->Manager;
+    mgr = &WkdExempts;
 
     /*
      * 先查扩展名（O(1) 哈希），命中即返回。
@@ -454,7 +451,7 @@ Return Value:
     if (Extension != NULL && Extension->Buffer && Extension->Length > 0) {
         // 暂时未定义
         DbgBreakPoint();
-        if (ExemptpMgrMatchExtension(Engine, Extension)) {
+        if (ExemptpMgrMatchExtension(Extension)) {
             return TRUE;
         }
     }
@@ -464,7 +461,7 @@ Return Value:
      * 语义等价于原 ExemptpMatchPathPattern 的精确/递归前缀匹配：
      *   - 精确规则（非 RECURSIVE）：FilePath 完整 key 命中
      *   - 目录规则（RECURSIVE）：FilePath 每级 '\' 边界截断的 key 命中
-     * key 为归一化小写路径（CopAddExemptedPath 入库时 CoNormalizeDosPath + 去尾斜杠）。
+     * key 为归一化小写路径（ExtpRegisterExemptedPath 入库时 CoNormalizeDosPath + 去尾斜杠）。
      * 命中后检查过期：过期条目视为未命中，继续向父级截断。
      */
     {
@@ -517,7 +514,6 @@ Return Value:
 _Use_decl_annotations_
 BOOLEAN
 CopCheckProcessExemptedByIdOrName(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ HANDLE ProcessId,
     _In_opt_ PCUNICODE_STRING ProcessName
     )
@@ -526,7 +522,6 @@ Routine Description:
     查询存储仓库：进程是否命中 PID 或进程名排除。
 
 Arguments:
-    Engine      - 子系统全局结构体。
     ProcessId   - 进程 ID（先查 PID 数组）。
     ProcessName - 可选进程名（再查进程名哈希），必须确保小写。
 
@@ -534,12 +529,12 @@ Return Value:
     TRUE 排除命中。
 --*/
 {
-    PEXEMPT_MANAGER Mgr = &Engine->Manager;
+    PWKD_EXEMPTION_ENGINE Mgr = &WkdExempts;
     PEXEMPT_PID_EXCLUSION pidEntry;
     PEXEMPT_PROCESS_EXCLUSION procEntry;
     BOOLEAN excluded = FALSE;
 
-    if (!Engine || !ProcessId) {
+    if (!ProcessId) {
         return FALSE;
     }
     
@@ -586,8 +581,8 @@ Return Value:
 /**************************************************/
 
 _Use_decl_annotations_
-CopAddExemptedPath(
-    _In_ PEXEMPT_ENGINE Engine,
+NTSTATUS
+ExtpRegisterExemptedPath(
     _In_ PCUNICODE_STRING Path,
     _In_ UINT8 Flags,
     _In_ ULONG TTLSeconds
@@ -597,7 +592,6 @@ Routine Description:
     添加路径排除。
 
 Arguments:
-    Engine     - 子系统全局结构体。
     Path       - 排除路径。
     Flags      - EXEMPT_FLAG_*。
     TTLSeconds - 临时排除有效期（0=永不过期）。
@@ -614,7 +608,7 @@ Return Value:
 
     PAGED_CODE();
     
-    if (!Engine || !Path || !Path->Buffer || Path->Length == 0) {
+    if (!Path || !Path->Buffer || Path->Length == 0) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -628,7 +622,7 @@ Return Value:
     }
 
     /* 路径标准化并转小写 */
-    status = CoNormalizeDosPath(Path, &normalized);
+    status = CoNormalizeDosPath(&normalized, Path);
     if (!NT_SUCCESS(status)) return status;
 
     entry = (PEXEMPT_PATH)ExAllocatePoolZero(
@@ -655,7 +649,7 @@ Return Value:
      * 插入成功 → Reference +1（RefCount 1→2，删除时 -1 归零释放）。
      */
     status = CoInsertHashMap(
-        &Engine->Manager.PathHashMap,
+        &WkdExempts.PathHashMap,
         entry->Path->Buffer,
         entry->Path->Length,
         (ULONG64)entry,
@@ -678,7 +672,6 @@ _IRQL_requires_(PASSIVE_LEVEL)
 _Must_inspect_result_
 NTSTATUS
 ExemptsMgrAddExtensionExclusion(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ PCUNICODE_STRING Extension,
     _In_ UINT8 Flags
     )
@@ -687,7 +680,6 @@ Routine Description:
     添加扩展名排除（大写归一化 + O(1) 哈希桶）。
 
 Arguments:
-    Engine    - 子系统全局结构体。
     Extension - 扩展名（不含点）。
     Flags     - EXEMPT_FLAG_*。
 
@@ -696,7 +688,7 @@ Return Value:
     STATUS_INSUFFICIENT_RESOURCES / STATUS_OBJECT_NAME_COLLISION。
 --*/
 {
-    PEXEMPT_MANAGER Mgr = &Engine->Manager;
+    PWKD_EXEMPTION_ENGINE Mgr = &WkdExempts;
     PEXEMPT_EXTENSION_EXCLUSION entry;
     WCHAR lowerBuf[EXEMPT_MAX_EXTENSION_LENGTH];
     UNICODE_STRING lowerKey = { 0 };
@@ -760,7 +752,6 @@ _IRQL_requires_(PASSIVE_LEVEL)
 _Must_inspect_result_
 NTSTATUS
 ExemptsMgrAddProcessExclusion(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ PCUNICODE_STRING ProcessName,
     _In_ UINT8 Flags
     )
@@ -769,7 +760,6 @@ Routine Description:
     添加进程名排除（大写归一化 + O(1) 哈希桶）。
 
 Arguments:
-    Engine      - 子系统全局结构体。
     ProcessName - 进程名。
     Flags       - EXEMPT_FLAG_*。
 
@@ -778,7 +768,7 @@ Return Value:
     STATUS_INSUFFICIENT_RESOURCES / STATUS_OBJECT_NAME_COLLISION。
 --*/
 {
-    PEXEMPT_MANAGER Mgr = &Engine->Manager;
+    PWKD_EXEMPTION_ENGINE Mgr = &WkdExempts;
     PEXEMPT_PROCESS_EXCLUSION entry;
     WCHAR lowerBuf[EXEMPT_MAX_PROCESS_NAME_LENGTH];
     UNICODE_STRING lowerKey = { 0 };
@@ -842,7 +832,6 @@ _IRQL_requires_(PASSIVE_LEVEL)
 _Must_inspect_result_
 NTSTATUS
 ExemptsMgrAddPidExclusion(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ HANDLE ProcessId,
     _In_opt_ ULONG TTLSeconds
     )
@@ -851,7 +840,6 @@ Routine Description:
     添加 PID 排除（固定数组，复用过期槽位）。
 
 Arguments:
-    Engine      - 子系统全局结构体。
     ProcessId   - 进程 ID。
     TTLSeconds  - 有效期（0=进程退出前有效）。
 
@@ -859,7 +847,7 @@ Return Value:
     STATUS_SUCCESS / STATUS_INVALID_PARAMETER / STATUS_INSUFFICIENT_RESOURCES。
 --*/
 {
-    PEXEMPT_MANAGER Mgr = &Engine->Manager;
+    PWKD_EXEMPTION_ENGINE Mgr = &WkdExempts;
     PEXEMPT_PID_EXCLUSION entry;
     PEXEMPT_PID_EXCLUSION existing;
     LARGE_INTEGER currentTime;
@@ -941,22 +929,20 @@ Return Value:
 _IRQL_requires_(PASSIVE_LEVEL)
 BOOLEAN
 ExemptsMgrRemovePathExclusion(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ PCUNICODE_STRING Path
     )
 /*++
 Routine Description:
-    移除路径排除（Engine 标志条目不可移除）。
+    移除路径排除（SYSTEM 标志条目不可移除）。
 
 Arguments:
-    Engine - 子系统全局结构体。
     Path   - 排除路径。
 
 Return Value:
     TRUE 已移除。
 --*/
 {
-    PEXEMPT_MANAGER Mgr = &Engine->Manager;
+    PWKD_EXEMPTION_ENGINE Mgr = &WkdExempts;
     PUNICODE_STRING normalized = NULL;
     PEXEMPT_PATH entry;
     USHORT pathChars;
@@ -966,7 +952,7 @@ Return Value:
     PAGED_CODE();
 
     /* 与插入同一归一化路径（小写 + 去尾斜杠），保证 key 一致 */
-    status = CoNormalizeDosPath(Path, &normalized);
+    status = CoNormalizeDosPath(&normalized, Path);
     if (!NT_SUCCESS(status)) {
         return FALSE;
     }
@@ -1010,24 +996,21 @@ Return Value:
 _IRQL_requires_(PASSIVE_LEVEL)
 BOOLEAN
 ExemptsMgrRemoveExtensionExclusion(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ PCUNICODE_STRING Extension
     )
 /*++
 Routine Description:
-    移除扩展名排除（Engine 标志条目不可移除）。
+    移除扩展名排除（SYSTEM 标志条目不可移除）。
 
 Arguments:
-    Engine    - 子系统全局结构体。
     Extension - 扩展名。
 
 Return Value:
     TRUE 已移除。
 --*/
 {
-    PEXEMPT_MANAGER Mgr = &Engine->Manager;
+    PWKD_EXEMPTION_ENGINE Mgr = &WkdExempts;
     PEXEMPT_EXTENSION_EXCLUSION entry;
-    WCHAR lowerBuf[EXEMPT_MAX_EXTENSION_LENGTH];
     UNICODE_STRING lowerKey = { 0 };
     BOOLEAN removed = FALSE;
 
@@ -1058,24 +1041,21 @@ Return Value:
 _IRQL_requires_(PASSIVE_LEVEL)
 BOOLEAN
 ExemptsMgrRemoveProcessExclusion(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ PCUNICODE_STRING ProcessName
     )
 /*++
 Routine Description:
-    移除进程名排除（Engine 标志条目不可移除）。
+    移除进程名排除（SYSTEM 标志条目不可移除）。
 
 Arguments:
-    Engine      - 子系统全局结构体。
     ProcessName - 进程名。
 
 Return Value:
     TRUE 已移除。
 --*/
 {
-    PEXEMPT_MANAGER Mgr = &Engine->Manager;
+    PWKD_EXEMPTION_ENGINE Mgr = &WkdExempts;
     PEXEMPT_PROCESS_EXCLUSION entry;
-    WCHAR lowerBuf[EXEMPT_MAX_PROCESS_NAME_LENGTH];
     UNICODE_STRING lowerKey = { 0 };
     BOOLEAN removed = FALSE;
 
@@ -1106,7 +1086,6 @@ Return Value:
 _IRQL_requires_(PASSIVE_LEVEL)
 BOOLEAN
 ExemptsMgrRemovePidExclusion(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ HANDLE ProcessId
     )
 /*++
@@ -1114,14 +1093,13 @@ Routine Description:
     移除 PID 排除。
 
 Arguments:
-    Engine    - 子系统全局结构体。
     ProcessId - 进程 ID。
 
 Return Value:
     TRUE 已移除。
 --*/
 {
-    PEXEMPT_MANAGER Mgr = &Engine->Manager;
+    PWKD_EXEMPTION_ENGINE Mgr = &WkdExempts;
     PEXEMPT_PID_EXCLUSION entry;
     BOOLEAN removed = FALSE;
 
@@ -1190,22 +1168,20 @@ ExemptpMgrClearNonSystemHashMap(
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID
 ExemptsMgrClearExclusions(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ EXEMPT_RULE_TYPE Type
     )
 /*++
 Routine Description:
-    按类型清空排除规则（保留 Engine 标志条目）。
+    按类型清空排除规则（保留 SYSTEM 标志条目）。
 
 Arguments:
-    Engine - 子系统全局结构体。
     Type   - EXEMPT_RULE_TYPE。
 
 Return Value:
     无。
 --*/
 {
-    PEXEMPT_MANAGER Mgr = &Engine->Manager;
+    PWKD_EXEMPTION_ENGINE Mgr = &WkdExempts;
 
     PAGED_CODE();
 
@@ -1257,7 +1233,7 @@ static const WCHAR* ExemptsDefaultSystemDirs[] = {
  * 核心系统进程 + 系统服务 + 现代 UI 组件 + 安全中心 + Windows 更新 +
  * Defender 组件。插入为 Engine 标志精确路径排除（非递归前缀=精确匹配）。
  */
-static const WCHAR* ExemptsDefaultEnginePaths[] = {
+static const WCHAR* WkdExemptedProcessSeeds[] = {
     /* 核心系统进程 */
     L"System",
     L"Registry",
@@ -1350,48 +1326,48 @@ static const WCHAR* ExemptsDefaultEnginePaths[] = {
 
 _Use_decl_annotations_
 VOID
-CoLoadDefaultExempts(
-    _In_ PEXEMPT_ENGINE Engine
+ExtSeedExemptedPaths(
+    VOID
     )
 /*++
 Routine Description:
-    加载内建默认排除：NTFS 元文件（递归）+ 系统服务精确路径（Engine 标志）。
+    加载内建默认排除：NTFS 元文件（递归）+ 系统服务精确路径（SYSTEM 标志）。
 
 Arguments:
-    Engine - 子系统全局结构体。
+    无。
 
 Return Value:
     无。
 --*/
 {
     ULONG i;
-    UNICODE_STRING str;
+    UNICODE_STRING string;
 
     PAGED_CODE();
 
-    if (!ExAcquireRundownProtection(&Engine->RundownRef)) {
+    if (!ExAcquireRundownProtection(&WkdExempts.RundownRef)) {
         return;
     }
 
-    for (i = 0; i < RTL_NUMBER_OF(ExemptsDefaultNtfsPaths); i++) {
-        RtlInitUnicodeString(&str, ExemptsDefaultNtfsPaths[i]);
-        CopAddExemptedPath(Engine, &str,
+    for (i = 0; i < ARRAYSIZE(ExemptsDefaultNtfsPaths); i++) {
+        RtlInitUnicodeString(&string, ExemptsDefaultNtfsPaths[i]);
+        ExtpRegisterExemptedPath(&string,
             EXEMPT_FLAG_SYSTEM | EXEMPT_FLAG_RECURSIVE, 0);
     }
 
-    for (i = 0; i < RTL_NUMBER_OF(ExemptsDefaultEnginePaths); i++) {
-        RtlInitUnicodeString(&str, ExemptsDefaultEnginePaths[i]);
-        CopAddExemptedPath(Engine, &str, EXEMPT_FLAG_SYSTEM, 0);
+    for (i = 0; i < ARRAYSIZE(WkdExemptedProcessSeeds); i++) {
+        RtlInitUnicodeString(&string, WkdExemptedProcessSeeds[i]);
+        ExtpRegisterExemptedPath(&string, EXEMPT_FLAG_SYSTEM, 0);
     }
 
     /* 内置白名单目录（System32/SysWOW64，递归前缀兜底） */
-    for (i = 0; i < RTL_NUMBER_OF(ExemptsDefaultSystemDirs); i++) {
-        RtlInitUnicodeString(&str, ExemptsDefaultSystemDirs[i]);
-        CopAddExemptedPath(Engine, &str,
+    for (i = 0; i < ARRAYSIZE(ExemptsDefaultSystemDirs); i++) {
+        RtlInitUnicodeString(&string, ExemptsDefaultSystemDirs[i]);
+        ExtpRegisterExemptedPath(&string,
             EXEMPT_FLAG_SYSTEM | EXEMPT_FLAG_RECURSIVE, 0);
     }
 
-    ExReleaseRundownProtection(&Engine->RundownRef);
+    ExReleaseRundownProtection(&WkdExempts.RundownRef);
 }
 
 /**************************************************/
@@ -1401,20 +1377,20 @@ Return Value:
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID
 ExemptsMgrCleanupExpired(
-    _In_ PEXEMPT_ENGINE Engine
+    VOID
     )
 /*++
 Routine Description:
     清理过期路径/PID 排除条目（由门面自建 60s 清理线程周期调用）。
 
 Arguments:
-    Engine - 子系统全局结构体。
+    无。
 
 Return Value:
     无。
 --*/
 {
-    PEXEMPT_MANAGER Mgr = &Engine->Manager;
+    PWKD_EXEMPTION_ENGINE Mgr = &WkdExempts;
     LARGE_INTEGER currentTime;
     ULONG i;
 
@@ -1524,7 +1500,6 @@ Return Value:
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID
 ExemptsMgrReapPidOnExit(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ HANDLE ProcessId
     )
 /*++
@@ -1533,14 +1508,13 @@ Routine Description:
     的条目。TTL>0 条目仍由清理线程（CleanupExpired）按过期时间回收。
 
 Arguments:
-    Engine    - 子系统全局结构体。
     ProcessId - 已退出进程 ID。
 
 Return Value:
     无。
 --*/
 {
-    PEXEMPT_MANAGER Mgr = &Engine->Manager;
+    PWKD_EXEMPTION_ENGINE Mgr = &WkdExempts;
     PEXEMPT_PID_EXCLUSION pidEntry;
 
     PAGED_CODE();

@@ -81,10 +81,111 @@
 #include "SectionTracker.h"
 #include "AmsiBypassDetector.h"
 #include "MemoryScanner.h"
+#include "../Common/Utils.h"   /* 统一熵核心 CoCalculateEntropy（2026-09 收敛 MmMonitorCalculateEntropy） */
 
 // ============================================================================
 // KERNEL-MODE COMPATIBILITY
 // ============================================================================
+
+//
+// 【2026-09-23 修复】迁移保留：SS 自定义 DPFLTR_NOISE_LEVEL。
+// WDK 26100 头仅定义 ERROR/WARNING/TRACE/INFO 四级，无 NOISE 级；
+// 数值 4 与 NT 调试级别约定一致（SS 遥测/明细日志级别）。
+//
+#ifndef DPFLTR_NOISE_LEVEL
+#define DPFLTR_NOISE_LEVEL 4
+#endif
+
+//
+// 【2026-09-23 修复】SS 事件结构定义补回（原 Shared/MemoryTypes.h 随迁移删除，
+// 使用点仅在本编译单元）。按使用点字段重建，FLAG 宏同源。
+//
+
+/* Shellcode 检测事件（MmMonitorScanForShellcode 输出） */
+typedef struct _SHELLCODE_DETECTION_EVENT {
+    ULONG           Size;
+    ULONG           Version;
+    LARGE_INTEGER   Timestamp;
+    UINT32          ProcessId;
+    UINT32          Reserved0;
+    UINT64          DetectionAddress;
+    UINT64          RegionBase;
+    UINT64          RegionSize;
+    UINT32          Entropy;
+    UINT32          ThreatScore;
+    UINT32          Confidence;
+    ULONG           Flags;
+    UCHAR           ContentSample[64];
+} SHELLCODE_DETECTION_EVENT, *PSHELLCODE_DETECTION_EVENT;
+
+#define SHELLCODE_FLAG_HIGH_ENTROPY     0x00000001
+
+/* 注入检测事件（MmMonitorDetectInjection 输出） */
+typedef struct _INJECTION_DETECTION_EVENT {
+    ULONG           Size;
+    ULONG           Version;
+    LARGE_INTEGER   Timestamp;
+    UINT32          SourceProcessId;
+    UINT32          TargetProcessId;
+    UINT32          InjectionType;      /* INJECTION_TYPE 值（规避头依赖） */
+    UINT32          Reserved0;
+    UINT64          InjectedAddress;
+    UINT64          InjectedSize;
+    UINT32          ThreatScore;
+    UINT32          Confidence;
+    ULONG           Flags;
+} INJECTION_DETECTION_EVENT, *PINJECTION_DETECTION_EVENT;
+
+#define INJECTION_FLAG_CROSS_SESSION    0x00000001
+
+/* 进程空心化检测事件（MmMonitorDetectHollowing 输出） */
+typedef struct _HOLLOWING_DETECTION_EVENT {
+    ULONG           Size;
+    ULONG           Version;
+    LARGE_INTEGER   Timestamp;
+    UINT32          HollowedProcessId;
+    UINT32          Reserved0;
+    UINT32          ThreatScore;
+    UINT32          Confidence;
+    ULONG           Flags;
+} HOLLOWING_DETECTION_EVENT, *PHOLLOWING_DETECTION_EVENT;
+
+#define HOLLOWING_FLAG_CONFIRMED        0x00000001
+
+/* 内存分配事件（2026-09-23 修复：SS Shared/MemoryTypes.h 迁移缺失的第四个
+ * 事件结构——EventLookaside 仅初始化/删除引用 sizeof，事件上送通道已裁剪；
+ * 字段按 SS 语义精简保留。Operation 以 ULONG 替代 MEMORY_OPERATION_TYPE
+ * （枚举头未随迁移），ProcessImagePath 固定 260 WCHAR 替代 MAX_FILE_PATH_LENGTH。 */
+typedef struct _MEMORY_ALLOC_EVENT {
+    ULONG           Size;
+    ULONG           Version;
+    LARGE_INTEGER   Timestamp;
+    ULONG64         MessageId;
+    ULONG           ProcessId;
+    ULONG           ThreadId;
+    ULONG           ParentProcessId;
+    ULONG           SessionId;
+    ULONG           Operation;          /* MEMORY_OPERATION_TYPE 值（ULONG 替代，规避头依赖） */
+    ULONG64         BaseAddress;
+    ULONG64         RegionSize;
+    ULONG           AllocationType;     /* MEM_COMMIT / MEM_RESERVE 等 */
+    ULONG           Protection;         /* PAGE_* */
+    ULONG           TargetProcessId;    /* 跨进程操作目标 */
+    ULONG           Flags;
+    ULONG           ThreatScore;        /* 0-1000 */
+    ULONG           DetectionFlags;
+    WCHAR           ProcessImagePath[260];
+} MEMORY_ALLOC_EVENT, *PMEMORY_ALLOC_EVENT;
+
+#define MEMALLOC_FLAG_RWX_INITIAL         0x00000001
+#define MEMALLOC_FLAG_LARGE_SIZE          0x00000002
+#define MEMALLOC_FLAG_UNBACKED            0x00000004
+#define MEMALLOC_FLAG_CROSS_PROCESS       0x00000008
+#define MEMALLOC_FLAG_IN_KNOWN_REGION     0x00000010
+#define MEMALLOC_FLAG_NEAR_NTDLL          0x00000020
+#define MEMALLOC_FLAG_STACK_REGION        0x00000040
+#define MEMALLOC_FLAG_HIGH_ENTROPY_AFTER  0x00000080
+#define MEMALLOC_FLAG_FOLLOWS_PATTERN     0x00000100
 
 //
 // MEM_IMAGE is defined in winnt.h (user-mode) but not available in kernel mode.
@@ -349,7 +450,6 @@ MmpInjectionDetectionCallback(
     _In_opt_ PVOID Context
     )
 {
-    BEHAVIOR_EVENT_TYPE beEventType;
     UINT32 threatScore;
 
     UNREFERENCED_PARAMETER(Context);
@@ -359,38 +459,12 @@ MmpInjectionDetectionCallback(
     }
 
     //
-    // Map injection technique to BehaviorEngine event type
+    // 【WkD 迁移说明】(2026-09-11)
+    // SS 原按 Result->Technique 映射 BehaviorEvent_*（RemoteThreadCreate/
+    // APCQueueInjection/ProcessHollowing/NtMapViewInjection/CallbackInjection/
+    // EarlyBirdInjection）后上报行为引擎；BehaviorEngine 不迁移，映射
+    // switch 已删除，检测结果仅经下方 DbgPrint 占位输出。
     //
-    switch (Result->Technique) {
-    case InjTechCreateRemoteThread:
-        beEventType = BehaviorEvent_RemoteThreadCreate;
-        break;
-    case InjTechApcInjection:
-        beEventType = BehaviorEvent_APCQueueInjection;
-        break;
-    case InjTechProcessHollowing:
-        beEventType = BehaviorEvent_ProcessHollowing;
-        break;
-    case InjTechProcessDoppelganging:
-    case InjTechMapViewOfSection:
-        beEventType = BehaviorEvent_NtMapViewInjection;
-        break;
-    case InjTechCallbackInjection:
-        beEventType = BehaviorEvent_CallbackInjection;
-        break;
-    case InjTechThreadHijacking:
-    case InjTechReflectiveDll:
-    case InjTechPeInjection:
-    case InjTechTlsCallback:
-    case InjTechExtraWindowMemory:
-    case InjTechAtomBombing:
-    default:
-        //
-        // Fallback for uncommon injection subtypes
-        //
-        beEventType = BehaviorEvent_EarlyBirdInjection;
-        break;
-    }
 
     //
     // Enforce minimum score of 60 â€” detector has already confirmed the chain
@@ -634,8 +708,10 @@ MmMonitorInitialize(
     // （WkdMemRegionBuildVadMap / WkdMemRegionGetProtectionChangeSuspicion /
     //  WkdMemRegionUpdateProcessRisk）覆盖，本块删除；
     // 对应 Config.EnableVADTracking 分支一并去除。
+    //（2026-09-23 修复：删除此处多余的右花括号——VadInitialize 块已在
+    //   上一行闭合，此 } 提前关闭 MmMonitorInitialize 函数体，致其后
+    //   if 语句脱离函数作用域报 C2059 语法错误）
     //
-    }
 
     if (g_MemoryMonitor.Config.EnableInjectionDetection) {
         Status = InjInitialize(
@@ -1424,7 +1500,6 @@ MmMonitorHandleAllocation(
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_NOISE_LEVEL,
                    "[WkDefender][MemoryMonitor] Suspicious allocation flagged: Pid=%u\n",
                    ProcessId);
-        }
     }
 
     MmMonitorReleaseProcessContext(Context);
@@ -1672,7 +1747,7 @@ MmMonitorHandleCrossProcessWrite(
     // Calculate entropy BEFORE acquiring lock (FIX-07: avoids large stack usage at elevated IRQL)
     //
     if (SourceBuffer != NULL && Size > 0 && Size <= g_MemoryMonitor.Config.MaxRegionSizeToScan) {
-        Entropy = MmMonitorCalculateEntropy(SourceBuffer, (SIZE_T)Size);
+        Entropy = CoCalculateEntropy(SourceBuffer, Size, 256);
     }
 
     //
@@ -1953,7 +2028,7 @@ MmMonitorScanForShellcode(
     //
     // Calculate entropy as a fast pre-filter
     //
-    Entropy = MmMonitorCalculateEntropy(Buffer, ScanSize);
+    Entropy = CoCalculateEntropy(Buffer, ScanSize, 256);
 
     //
     // If entropy exceeds threshold, delegate to the full ShellcodeDetector engine
@@ -2001,7 +2076,7 @@ MmMonitorScanForShellcode(
                         Buffer,
                         ScanSize,
                         syscallInfos,
-                        RTL_NUMBER_OF(syscallInfos),
+                        ARRAYSIZE(syscallInfos),
                         &syscallCount
                     );
 
@@ -2458,86 +2533,8 @@ MmMonitorDetectHollowing(
     return HollowingDetected;
 }
 
-_IRQL_requires_max_(DISPATCH_LEVEL)
-UINT32
-MmMonitorCalculateEntropy(
-    _In_reads_bytes_(Size) PVOID Buffer,
-    _In_ SIZE_T Size
-    )
-{
-    PUCHAR Data = (PUCHAR)Buffer;
-    ULONG ByteCount[256] = { 0 };
-    SIZE_T i;
-    UINT32 Entropy = 0;
-    ULONG Count;
-
-    if (Buffer == NULL || Size == 0) {
-        return 0;
-    }
-
-    //
-    // Count byte frequencies
-    //
-    for (i = 0; i < Size; i++) {
-        ByteCount[Data[i]]++;
-    }
-
-    //
-    // Shannon entropy: H = -sum(p * log2(p))
-    // Using fixed-point arithmetic: all values scaled by 1000.
-    //
-    // For each byte value with count c in N total bytes:
-    //   p = c/N
-    //   -p * log2(p) = (c/N) * log2(N/c) = (c/N) * (log2(N) - log2(c))
-    //
-    // We use integer log2 approximation: floor(log2(x)) * 1000 + fractional correction.
-    // This gives entropy * 1000 in range [0, 8000].
-    //
-    {
-        ULONG Log2N = 0;
-        ULONG TempN = (ULONG)Size;
-
-        // floor(log2(Size))
-        while (TempN > 1) {
-            Log2N++;
-            TempN >>= 1;
-        }
-
-        for (i = 0; i < 256; i++) {
-            ULONG Log2C = 0;
-            ULONG TempC;
-
-            Count = ByteCount[i];
-            if (Count == 0) {
-                continue;
-            }
-
-            // floor(log2(Count))
-            TempC = Count;
-            while (TempC > 1) {
-                Log2C++;
-                TempC >>= 1;
-            }
-
-            //
-            // Contribution = (Count / Size) * (Log2N - Log2C) * 1000
-            //              = Count * (Log2N - Log2C) * 1000 / Size
-            //
-            if (Log2N > Log2C) {
-                Entropy += (UINT32)((UINT64)Count * (Log2N - Log2C) * 1000ULL / Size);
-            }
-        }
-    }
-
-    //
-    // Cap at 8000 (8 bits max entropy * 1000)
-    //
-    if (Entropy > 8000) {
-        Entropy = 8000;
-    }
-
-    return Entropy;
-}
+// 熵计算已收敛：本文件原 MmMonitorCalculateEntropy（floor-log2 ×1000）删除，
+// 统一走 Common CoCalculateEntropy（定点查表 ×1000，精度更高），2026-09。
 
 // ============================================================================
 // VAD TRACKING

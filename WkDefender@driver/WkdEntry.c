@@ -14,11 +14,12 @@
 //#include "AnalysisEngine/AnalysisEngine.h"
 //#include "AnalysisEngine/IocAppControl.h"
 //#include "ThreatScoring/ThreatScoring.h"
-//#include "Common/Exempts/Exempts.h"
+//#include "Include/Exempts.h"
 //#include "Process/ProcessPairContext.h"
-#include "Include/FileSystem.h"      /* 文件系统子系统对外公共头（编排器 FsInitialize/FsCleanup + 备份服务，
+#include "Include/FileSystem.h"      /* 文件系统子系统对外公共头（编排器 FsInitializeFileSystemEngine/FsCleanup + 备份服务，
                                         2026-09-13 重构：外部一律走 Include\FileSystem.h，
-                                        禁止直接包含 FileSystem\FileSystem.h 内部私有头） */
+                                        禁止直接包含 FileSystem\FileSystemInternal.h 内部私有头） */
+#include "Include/AccessControl.h"   /* 2026-10 头收口：访问控制公共头（受保护路径表收尾 WkdFpShutdown，移交至引擎排空后） */
 #include <ntifs.h>
 
 /* ==================================================================
@@ -37,7 +38,7 @@
 #include "Notification/AlpcService.h"
 #include "AnalysisEngine/AnalysisEngine.h"
 #include "ThreatScoring/ThreatScoring.h"
-#include "Common/Exempts/Exempts.h"
+#include "Include/Exempts.h"
 #include "Process/ProcessMonitor.h"
 #include "Callbacks/ProcessNotification.h"
 #include "Callbacks/ImageNotification.h"
@@ -54,30 +55,30 @@
 #define INIT_NTF        0x00000001  /* NtfInitializeService */
 #define INIT_AE         0x00000002  /* AeInitialize */
 #define INIT_TS         0x00000004  /* TsInitialize */
-#define INIT_EXEMPT     0x00000008  /* CoInitializeExempts */
-#define INIT_FS         0x00000010  /* FsInitialize（文件系统子系统编排器：能力模块 + 薄层注册） */
+#define INIT_EXEMPT     0x00000008  /* ExtInitializeExemptionEngine */
+#define INIT_FS         0x00000010  /* FsInitializeFileSystemEngine（文件系统子系统编排器：能力模块 + 薄层注册） */
 #define INIT_PM         0x00000020  /* PmInitialize */
 #define INIT_CB_PROCESS 0x00000040  /* CbProcessNotifyInitialize */
 #define INIT_CB_THREAD  0x00000080  /* CbThreadNotifyInitialize */
 #define INIT_CB_OBJECT  0x00000100  /* CbInitializeObjectNotify */
-#define INIT_CB_IMAGE   0x00000200  /* CbInitializeImageNotify */
+#define INIT_CB_IMAGE   0x00000200  /* CbInitializeImageNotification */
 #define INIT_MS         0x00000400  /* MsInitialize */
 #define INIT_SCM        0x00000800  /* SmInitialize */
 #define INIT_ABD        0x00001000  /* AbdInitialize */
 #define INIT_AC         0x00002000  /* IocAppControlInitialize */
-#define INIT_MT         0x00010000  /* MtInitialize（全局镜像对象表） */
-#define INIT_SP         0x00020000  /* SpCreateSelfProtectionEngine */
-#define INIT_CB_REG     0x00040000  /* CbInitializeRegistryNotify */
-#define INIT_PAP        0x00080000  /* PapInitialize（进程访问保护引擎） */
-#define INIT_TAP        0x00100000  /* TapInitialize（线程访问保护引擎） */
-#define INIT_ETW        0x00200000  /* EtwProviderInitialize（ETW Provider 独立子系统） */
-#define INIT_MVP        0x00400000  /* MvpInitialize（内存区域定时一致性校验器） */
+#define INIT_MT         0x00010000  /* PsInitializeMoudleTracker（全局镜像对象表） */
+#define INIT_SP         0x00020000  /* AcInitializeAccessControlEngine */
+#define INIT_ETW        0x00040000  /* EtwProviderInitialize（ETW 迁移 2026-09-07） */
+#define INIT_PAP        0x00080000  /* PapShutdown：进程访问保护 */
+#define INIT_TAP        0x00100000  /* TapShutdown：线程访问保护 */
+#define INIT_MVP        0x00200000  /* MvpShutdown：内存区域验证 */
+#define INIT_CB_REG     0x00400000  /* CbShutdownRegistryNotify：注册表回调保护 */
 
 //
-// 自防护引擎句柄（已从编译排除，2026-09-03）：见 WkdEntry.c DriverEntry 中
-// SpInitializeSelfProtectionEngine 调用被注释。
+// 自防护引擎句柄（2026-10 单例化）：全局唯一实例 g_SpEngine 的定义已移入
+// AccessControlEngine.c（去 static），WkdEntry 不再持有引擎句柄——生命周期
+// API 全部无参化（AcInitializeAccessControlEngine / SpShutdownSelfProtectionEngine）。
 //
-PWKD_ACCESS_CONTROL_ENGINE g_SpEngine = NULL;
 
 //
 // 需要保护的内核回调函数地址通过各回调模块的 getter 获取
@@ -135,9 +136,9 @@ VOID DriverUnload(PDRIVER_OBJECT DriverObject)
      * （2026-09-03 恢复：RegistryCallback 重新参与编译） */
     CbShutdownRegistryNotify();
 
-    /* 清理自防护引擎（2026-09-03 恢复）：统一逆序关闭 CP/AU/AD/IM/RG */
-    SpShutdownSelfProtectionEngine(g_SpEngine);
-    g_SpEngine = NULL;
+    /* 清理自防护引擎（2026-09-03 恢复；2026-10 单例化无参）：
+     * 统一逆序关闭 CP/AU/AD/IM/RG，内部清空并释放全局实例 g_SpEngine */
+    SpShutdownSelfProtectionEngine();
 
     /* 清理 ALPC 通信服务（先停，杜绝卸载窗口的规则推送竞态） */
     AlpcCleanupService();
@@ -147,6 +148,11 @@ VOID DriverUnload(PDRIVER_OBJECT DriverObject)
 
     /* 清理排除子系统（在 TsShutdown 之前、PmCleanup 之后） */
     ExemptsCleanup();
+
+    /* 受保护路径表收尾（2026-09-23 挂载：表已内嵌引擎对象 g_SpEngine->
+     * ProtectedFileMap，释放并入 SpShutdownSelfProtectionEngine 内部——
+     * 引擎 rundown 排空 + g_SpEngine 置空之前完成，此处无需再调用；
+     * 原 WkdFpShutdown() 调用已删除（置于此处将因引擎已释放而 UAF）。 */
 
     /* 清理 ETW Provider（独立子系统；置于所有潜在事件写入方之后停止，
      * 保证 in-flight 写入排空时无新事件源引用 Provider） */
@@ -182,6 +188,13 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegPath)
         goto Cleanup;
     }
 
+    /* 0. 卷映射主动构建（FileSystem\VolumeManager.c，2026-09-23 重构）：
+     * 盘符枚举（\DosDevices\X: → \Device\...）脱离 CoNormalizeDosPath 热路径
+     * 前移至初始化：A-Z 偏移映射 + 推锁读写分离，运行期正查/反查零符号链接
+     * 查询。须早于访问控制引擎播种（AcpSeedSelf/AcpSeedBackupDirectories 的
+     * CoNormalizeDosPath 正查依赖本映射）；独立于 FS 子系统初始化。 */
+    FsInitializeVolumeDeviceDosNameCache();
+
     /* 0. 初始化同步消息基础设施 */
     WkdSyncInitialize(&g_SyncMgr);
 
@@ -192,15 +205,15 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegPath)
      *     非致命：失败不影响其余子系统加载；ETW 仅作为 ALPC 断连时的
      *     旁路观测信道与诊断通道。本期不接入任何现有回调（ProcessNotify
      *     等 EtwWrite 接线为下一阶段），仅 9xx 诊断事件自产验证连通性。 */
-    status = EtwProviderInitialize();
-    if (!NT_SUCCESS(status)) {
-        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
-            "[WkDefender] EtwProviderInitialize failed (non-fatal): 0x%X\n", status);
-    } else {
-        initFlags |= INIT_ETW;
-        EtwWriteDiagnosticEvent(WkdMessage_DriverStarted, 0x0001, 2, 0,
-            L"WkDefender", L"ETW Provider 初始化成功");
-    }
+    // status = EtwProviderInitialize();
+    // if (!NT_SUCCESS(status)) {
+    //     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+    //         "[WkDefender] EtwProviderInitialize failed (non-fatal): 0x%X\n", status);
+    // } else {
+    //     initFlags |= INIT_ETW;
+    //     EtwWriteDiagnosticEvent(WkdMessage_DriverStarted, 0x0001, 2, 0,
+    //         L"WkDefender", L"ETW Provider 初始化成功");
+    // }
 
     /* 1. 通知管理器（最先初始化，其他模块依赖消息系统）
      *    注册 ALPC 转发回调（B1 修复），异步消息不再被丢弃 */
@@ -213,13 +226,13 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegPath)
     initFlags |= INIT_NTF;
 
     /* 2. 分析引擎（IocEngine + IoaEngine） */
-    status = AeInitialize();
-    if (!NT_SUCCESS(status)) {
-        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-            "[WkDefender] AeInitialize failed: 0x%X\n", status);
-        goto Cleanup;
-    }
-    initFlags |= INIT_AE;
+    // status = AeInitialize();
+    // if (!NT_SUCCESS(status)) {
+    //     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+    //         "[WkDefender] AeInitialize failed: 0x%X\n", status);
+    //     goto Cleanup;
+    // }
+    // initFlags |= INIT_AE;
 
     /* 2.1 AppControl 执行策略引擎（AnalysisEngine 家族判定分区）
      *     默认 Audit 模式 + 门控关闭（IocAcEnabled()=FALSE，零行为变化）；
@@ -233,39 +246,33 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegPath)
     //initFlags |= INIT_AC;
 
     /* 3. 威胁评分引擎 */
-    status = TsInitialize(&WkdTsEngine);
-    if (!NT_SUCCESS(status)) {
-        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-            "[WkDefender] TsInitialize failed: 0x%X\n", status);
-        goto Cleanup;
-    }
-    initFlags |= INIT_TS;
+    // status = TsInitialize(&WkdTsEngine);
+    // if (!NT_SUCCESS(status)) {
+    //     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+    //         "[WkDefender] TsInitialize failed: 0x%X\n", status);
+    //     goto Cleanup;
+    // }
+    // initFlags |= INIT_TS;
 
-    /* 2.1 排除子系统（在 PmInitialize 之前，进程创建回调需要 CoEvaluateProcessExemption）
-     * 2026-08-10 恢复：Common\Exempts 重新引入并验证加载正常。 */
-    status = CoInitializeExempts();
+    /* 2.1 排除子系统（在 PmInitialize 之前，进程创建回调需要 CoExemptProcessEvaluation）
+     * 2026-08-10 恢复：Exempts 重新引入并验证加载正常。 */
+    status = ExtInitializeExemptionEngine();
     if (!NT_SUCCESS(status)) {
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
-            "[WkDefender] CoInitializeExempts failed (non-fatal): 0x%X\n", status);
+            "[WkDefender] ExtInitializeExemptionEngine failed (non-fatal): 0x%X\n", status);
         /* 非致命：排除子系统不可用时所有进程走正常流程 */
     } else {
         initFlags |= INIT_EXEMPT;
     }
 
-    /* 1.1 文件系统子系统统一初始化（编排器入口）。
-     *     内部顺序：FileScan → UDC（注释禁用）→ Pfcp（注释禁用）→ Poc → Pwc
-     *     → 薄层注册（minifilter + YARA 专用 FLT 端口 + StartFiltering，与
-     *     ALPC 主通道并存互不污染）→ Pas（代码执行映射检测）→ FBE（勒索
-     *     CoW 备份/回滚）→ NPM（命名管道 C2/冒充检测）。
-     *     失败不阻断加载（各能力模块失败非致命，fail-open；仅薄层注册失败
-     *     视为子系统级失败，内部已逆序回退，不置 INIT_FS）。 */
-    status = FsInitialize(DriverObject);
+    /* 3.3 自防护引擎（已从编译排除，2026-09-03；2026-10 单例化无参）：
+     *     统一编排 CP+AU+AD+IM+SHA。原逻辑在 CbThreadNotifyInitialize 之后
+     *     创建并初始化；排除后不注册引擎。失败非致命，仅丧失自保护能力。 */
+    status = AcInitializeAccessControlEngine();
     if (!NT_SUCCESS(status)) {
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
-            "[WkDefender] FsInitialize failed (non-fatal): 0x%X\n", status);
-    } else {
-        initFlags |= INIT_FS;
-    }
+            "[WkDefender] AcInitializeAccessControlEngine failed (non-fatal): 0x%08X\n", status);
+    } else initFlags |= INIT_SP;
 
     /* 2. 进程监控器（进程追踪基础设施） */
     status = PmInitialize();
@@ -292,22 +299,22 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegPath)
             "[WkDefender] PmEnumerateProcesses failed (non-fatal): 0x%X\n", status);
     }
 
-    /* 3.1.1 全局镜像对象表（2026-08-11：须在 CbInitializeImageNotify 之前；
+    /* 3.1.1 全局镜像对象表（2026-08-11：须在 CbInitializeImageNotification 之前；
      *        PsFindOrCreateModule 依赖表，失败则禁用镜像监控，避免撞未初始化表） */
-    status = MtInitialize();
+    status = PsInitializeMoudleTracker();
     if (!NT_SUCCESS(status)) {
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
-            "[WkDefender] MtInitialize failed (image monitor disabled): 0x%X\n", status);
+            "[WkDefender] PsInitializeMoudleTracker failed (image monitor disabled): 0x%X\n", status);
     } else {
         initFlags |= INIT_MT;
 
         /* 3.2 镜像加载回调（独立模块，DEC-05）：经 ALPC 异步上送 ImageLoad 给 agent
          *     触发机制 B 内存 YARA。非致命，失败仅失去镜像加载可见性。
          */
-        status = CbInitializeImageNotify();
+        status = CbInitializeImageNotification();
         if (!NT_SUCCESS(status)) {
             DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
-                "[WkDefender] CbInitializeImageNotify failed (non-fatal): 0x%X\n", status);
+                "[WkDefender] CbInitializeImageNotification failed (non-fatal): 0x%X\n", status);
         } else {
             initFlags |= INIT_CB_IMAGE;
         }
@@ -326,48 +333,54 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegPath)
         initFlags |= INIT_CB_THREAD;
     }
 
-    /* 3.3 自防护引擎（已从编译排除，2026-09-03）：统一编排 CP+AU+AD+IM+SHA。
-     *     原逻辑在 CbThreadNotifyInitialize 之后创建并初始化；排除后不注册引擎。 */
-    status = SpInitializeSelfProtectionEngine(&g_SpEngine);
-    if (!NT_SUCCESS(status)) {
-        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
-            "[WkDefender] SpInitializeSelfProtectionEngine failed (non-fatal): 0x%08X\n", status);
-    } else initFlags |= INIT_SP;
-
-
     /* 3.4 注册表回调节点（独立 CM 回调节点，注册表自保护消费方）。
      *     在自防护引擎（含 RG 注册表自保护初始化）之后注册，保证消费方已
      *     就绪；失败非致命，仅丧失注册表写保护，不阻断加载。 */
-    //status = CbInitializeRegistryNotify(DriverObject);
-    //if (!NT_SUCCESS(status)) {
+    // status = CbInitializeRegistryNotify(DriverObject);
+    // if (!NT_SUCCESS(status)) {
     //    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
     //        "[WkDefender] CbInitializeRegistryNotify failed (non-fatal): 0x%08X\n", status);
-    //} else {
+    // } else {
     //    initFlags |= INIT_CB_REG;
-    //}
+    // }
 
+    /* 1.1 文件系统子系统统一初始化（编排器入口）。
+     *     内部顺序：FileScan → UDC（注释禁用）→ Pfcp（注释禁用）→ Poc → Pwc
+     *     → 薄层注册（minifilter + YARA 专用 FLT 端口 + StartFiltering，与
+     *     ALPC 主通道并存互不污染）→ Pas（代码执行映射检测）→ FBE（勒索
+     *     CoW 备份/回滚）→ NPM（命名管道 C2/冒充检测）。
+     *     失败不阻断加载（各能力模块失败非致命，fail-open；仅薄层注册失败
+     *     视为子系统级失败，内部已逆序回退，不置 INIT_FS）。 */
+    status = FsInitializeFileSystemEngine(DriverObject);
+    if (!NT_SUCCESS(status)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+            "[WkDefender] FsInitializeFileSystemEngine failed (non-fatal): 0x%X\n", status);
+    } else {
+        initFlags |= INIT_FS;
+    }
+    
     /* 3.5 Pap 进程访问防护运行时（判定逻辑随 Callbacks/ObjectNotification.c 托管；
      *     此处仅完成运行时/速率状态初始化）。
      *     必须在 CbInitializeObjectNotify 之前初始化（OB 回调依赖就绪）。
      *     失败非致命：仅丧失受保护进程剥离能力，不阻断加载。 */
-    status = PapInitialize();
-    if (!NT_SUCCESS(status)) {
-        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
-            "[WkDefender] PapInitialize failed (non-fatal): 0x%08X\n", status);
-    } else {
-        initFlags |= INIT_PAP;
-    }
+    // status = PapInitialize();
+    // if (!NT_SUCCESS(status)) {
+    //     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+    //         "[WkDefender] PapInitialize failed (non-fatal): 0x%08X\n", status);
+    // } else {
+    //     initFlags |= INIT_PAP;
+    // }
 
     /* 3.6 Tap 线程访问保护引擎（线程级剥离策略侧，机制侧为 ObjectNotify）。
      *     依赖 Pap 等级查询（只读路径），须在 Pap 之后初始化。
      *     失败非致命：仅丧失线程级剥离能力，不阻断加载。 */
-    status = TapInitialize();
-    if (!NT_SUCCESS(status)) {
-        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
-            "[WkDefender] TapInitialize failed (non-fatal): 0x%08X\n", status);
-    } else {
-        initFlags |= INIT_TAP;
-    }
+    // status = TapInitialize();
+    // if (!NT_SUCCESS(status)) {
+    //     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+    //         "[WkDefender] TapInitialize failed (non-fatal): 0x%08X\n", status);
+    // } else {
+    //     initFlags |= INIT_TAP;
+    // }
 
     /* 4. Ob 回调（进程/线程 PreOperation：Pap/Tap 审计主链完成受保护进程
      *     句柄危险位剥离 + 敏感访问监控上报（IOA 引擎）。
@@ -406,13 +419,13 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegPath)
      * 均已就绪）与进程创建回调基线（Phase 0.1）；周期枚举当前 VAD 与
      * RegionList 对账，接续 PASSIVE_LEVEL 定时线程。
      * 失败非致命：仅失去一致性兜底，事件轨/基线仍可增量工作。 */
-    status = MvpInitialize();
-    if (!NT_SUCCESS(status)) {
-        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
-            "[WkDefender] MvpInitialize failed (non-fatal): 0x%X\n", status);
-    } else {
-        initFlags |= INIT_MVP;
-    }
+    // status = MvpInitialize();
+    // if (!NT_SUCCESS(status)) {
+    //     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+    //         "[WkDefender] MvpInitialize failed (non-fatal): 0x%X\n", status);
+    // } else {
+    //     initFlags |= INIT_MVP;
+    // }
 
     /* 6. Syscall ETW 监控 */
     //status = SmInitialize();
@@ -445,9 +458,12 @@ Cleanup:
     if (initFlags & INIT_TAP)      TapShutdown();
     if (initFlags & INIT_CB_REG)   CbShutdownRegistryNotify();
     if (initFlags & INIT_SP) {
-        SpShutdownSelfProtectionEngine(g_SpEngine);
-        g_SpEngine = NULL;
+        SpShutdownSelfProtectionEngine();   /* 2026-10 单例化无参（内部清空 g_SpEngine） */
     }
+    /* 受保护路径表收尾（2026-09-23 挂载）：表已内嵌引擎对象，释放并入
+     * SpShutdownSelfProtectionEngine 内部（引擎 rundown 排空 + g_SpEngine
+     * 置空之前完成），此处无需再调用；原 WkdFpShutdown() 调用已删除
+     * （置于 SP 引擎 shutdown 之后将因引擎已释放而 UAF）。 */
     if (initFlags & INIT_ETW)      EtwProviderShutdown();
     //if (initFlags & INIT_TS)       TsShutdown(WkdTsEngine);
     //if (initFlags & INIT_AC)       IocAppControlShutdown();

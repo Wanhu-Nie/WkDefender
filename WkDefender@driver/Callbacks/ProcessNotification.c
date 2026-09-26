@@ -140,7 +140,7 @@ CbpIsCriticalBootProcess(
         return FALSE;
     }
 
-    for (ULONG i = 0; i < RTL_NUMBER_OF(WkdCriticalBootImages); i++) {
+    for (ULONG i = 0; i < ARRAYSIZE(WkdCriticalBootImages); i++) {
         RtlInitUnicodeString(&needle, WkdCriticalBootImages[i]);
 
         /* 路径比目标短则无法匹配 */
@@ -206,7 +206,7 @@ CbProcessNotifyInitialize(
     }
 
     /* 镜像加载回调已迁至独立模块 Callbacks/ImageNotification.c（DEC-05），
-     * 由 WkdEntry.c 直接调 CbInitializeImageNotify，不在此注册。 */
+     * 由 WkdEntry.c 直接调 CbInitializeImageNotification，不在此注册。 */
 
     WkdCallbackManager.Initialized = TRUE;
 
@@ -567,8 +567,11 @@ CbpHanleProcessTermination(
     /* TODO[ProcessNotify→PrivilegeMonitor]: PmMarkProcessTerminated(g_PrivilegeMonitor, ProcessId); */
     /* TODO[ProcessNotify→InjectionDetector]: MmMonitorNotifyInjectionProcessExit(ProcessId); */
     /* 2026-08-10 [FileSystem 排除]: FBE 进程退出提交注释
-     * （FsBackupCommitProcess 定义于 FileSystem\FileSystem.c 编排器封装，
-     *   2026-09-13 重构后经 FsBackupCommitProcess 暴露；暂不参与编译） */
+     * 2026-09-22 撤销：进程退出备份清场已随 FileContext 销毁天然接线
+     * （WkdDestroyFileContext → FsBackupDetachProcessContext →
+     * FbeDetachProcessContext），FsBackupCommitProcess 死代码路径删除。
+     * 2026-10 备份全局化：该接线全链撤销——备份条目生命周期与进程解绑，
+     * 进程退出不再触达条目（权威源 WkdFileSystemEngine.FileBackup）。 */
 #if 0 /* [FileSystem 排除-暂存代码] */
     /* FBE 进程退出提交：丢弃备份（PnpHandleProcessTermination
      * →FbeCommitProcess，SS ProcessNotify.c:4034）。PASSIVE_LEVEL，
@@ -747,7 +750,7 @@ PnpSafeWcsStrI(
 // [死代码] 已知系统进程检查（PnpIsKnownSystemProcess L4233-4269）
 // 功能：PID<=4（System/Idle）跳过详细分析——SS 的性能优化，非安全控制。
 // 不接入原因：wkd 创建热路径已被 Agent 同步裁决限速；AepIsCriticalProcess
-//   （AnalysisEngine.c:418）覆盖关键进程阻断豁免，CoEvaluateProcessExemption
+//   （AnalysisEngine.c:418）覆盖关键进程阻断豁免，CoExemptProcessEvaluation
 //   （SecurityFlags.Trusted）覆盖可信跳过。
 // 激活条件：若需在 PmCreateProcess 早期跳过 PID<=4 详细分析，接入本函数。
 //
@@ -766,7 +769,7 @@ PnpIsKnownSystemProcess(
 // 功能：PPID 欺骗/编码命令/无有效签名 → 不可信；System32/SysWOW64/WinSxS
 //   路径且无 ".." 路径遍历 → 可信。SS 用于 ShouldBlock 后"信任覆盖阻断"。
 // 不接入原因：wkd Agent 同步裁决（PmpNotifyProcessCreation）与驱动信任
-//   （CoEvaluateProcessExemption/SecurityFlags.Trusted）的优先级未定——驱动信任能否决
+//   （CoExemptProcessEvaluation/SecurityFlags.Trusted）的优先级未定——驱动信任能否决
 //   Agent DENY 待确认，未决前保留功能面不接线。
 // 激活条件：确定"驱动信任 vs Agent 同步 DENY"优先级后接线。
 //

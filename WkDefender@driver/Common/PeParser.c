@@ -2,114 +2,12 @@
 /*  WkDefender — 统一 PE 解析核心（PeParser）        */
 /*                                                  */
 /*  核心实现：融合边界校验 + 标准事实填充 +           */
-/*  布局感知寻址 + 熵双变体 + 导出解析。             */
+/*  布局感知寻址 + 导出解析。                       */
 /*  零分配热路径，单 SEH 包整条流水线。              */
 /**************************************************/
 
 #include "PeParser.h"
 
-/**************************************************/
-/*                  熵双变体                       */
-/**************************************************/
-
-_Use_decl_annotations_
-ULONG
-WkdPeEntropyWkd(
-    _In_reads_bytes_(Size) PUCHAR Data,
-    _In_ ULONG Size
-    )
-/*++
-    Routine Description（描述）:
-        wkd 简化熵（uniqueFactor+distFactor，0-1000 尺度，无浮点）。
-        必须与重构前 ImgpParsePeFacts 内联实现逐字节一致（对拍基准）。
-
-    Arguments（参数）:
-        Data - 节内容缓冲（调用方保证可读）。
-        Size - 采样长度（建议 <= WKD_PE_MAX_ENTROPY_SCAN）。
-
-    Return Value:
-        熵值 [0, 1000]。
---*/
-{
-    ULONG freq[256] = { 0 };
-    ULONG uniqueBytes = 0, maxCount = 0, totalBytes = 0;
-    ULONG entScaled = 0;
-
-    if (Data == NULL || Size == 0) {
-        return 0;
-    }
-
-    for (ULONG b = 0; b < Size; b++) {
-        freq[Data[b]]++;
-        totalBytes++;
-    }
-    for (ULONG c = 0; c < 256; c++) {
-        if (freq[c] > 0) {
-            uniqueBytes++;
-            if (freq[c] > maxCount) {
-                maxCount = freq[c];
-            }
-        }
-    }
-    if (uniqueBytes > 0 && totalBytes > 0) {
-        ULONG64 uniqueFactor = ((ULONG64)uniqueBytes * 500) / 256;
-        ULONG64 distFactor = (maxCount > 0)
-            ? 500 - (((ULONG64)maxCount * 500) / totalBytes) : 500;
-        entScaled = (ULONG)(uniqueFactor + distFactor);
-        if (entScaled > 1000) {
-            entScaled = 1000;
-        }
-    }
-    return entScaled;
-}
-
-_Use_decl_annotations_
-ULONG
-WkdPeEntropyShannon(
-    _In_reads_bytes_(Size) PUCHAR Data,
-    _In_ ULONG Size
-    )
-/*++
-    Routine Description（描述）:
-        PS 语义 Shannon 熵近似（prob*10000/Size + 右移 logApprox，clamp 800）。
-        ImgpCalculateSectionEntropy，供 PhantomSensor 回调。
-
-    Arguments（参数）:
-        Data - 数据缓冲。
-        Size - 采样长度。
-
-    Return Value:
-        熵值 [0, 800]。
---*/
-{
-    ULONG byteCount[256] = { 0 };
-    ULONG entropy = 0;
-
-    if (Data == NULL || Size == 0) {
-        return 0;
-    }
-    for (ULONG i = 0; i < Size; i++) {
-        byteCount[Data[i]]++;
-    }
-    for (ULONG i = 0; i < 256; i++) {
-        if (byteCount[i] > 0) {
-            ULONG prob = (byteCount[i] * 10000) / Size;
-            if (prob > 0 && prob < 10000) {
-                ULONG logApprox = 0;
-                ULONG tmp = prob;
-                while (tmp > 0) {
-                    logApprox++;
-                    tmp >>= 1;
-                }
-                entropy += (prob * logApprox) / 10000;
-            }
-        }
-    }
-    if (entropy > 800) {
-        entropy = 800;
-    }
-    return entropy;
-}
 
 /**************************************************/
 /*               布局感知寻址                      */

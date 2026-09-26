@@ -2,9 +2,9 @@
 /*  WkDefender — 排除子系统门面/管理引擎             */
 /*                                                   */
 /*  本文件是 Exempts 子系统的唯一对外接口。持有全局   */
-/*  子系统结构体 EXEMPT_ENGINE WkdExempts（集中记录   */
+/*  子系统结构体 WKD_EXEMPTION_ENGINE WkdExempts（集中记录   */
 /*  各组件状态 + 全局 rundown 保护 + 清理线程），     */
-/*  编排 CoEvaluateProcessExemption 统一判定，转发规则管理门面， */
+/*  编排 CoExemptProcessEvaluation 统一判定，转发规则管理门面， */
 /*  恢复关闭清理链。                                 */
 /*                                                   */
 /*  组件职责:                                        */
@@ -13,12 +13,13 @@
 /*    ExemptPath.c     — 无状态路径算法              */
 /**************************************************/
 
-#include "ExemptsInternal.h"
-#include "../../Process/ProcessMonitor.h"   /* WKD_PROCESS / WKD_SECURITY_CONTEXT */
-#include "../Constants.h"                   /* WkdIntegrityEdr */
+#include "ExemptsInternal.h"                /* ../Include/Exempts.h 经私有头传递（门面 + 扩展名注册表契约） */
+#include "../Process/ProcessMonitor.h"   /* WKD_PROCESS / WKD_SECURITY_CONTEXT */
+#include "../Common/Constants.h"                   /* WkdIntegrityEdr */
+#include "../Include/AccessControl.h"   /* 敏感域实现承载（编排层特权接触公共头，2026-09-22/10 头收口） */
 
 #ifdef ALLOC_PRAGMA
-#pragma alloc_text(PAGE, CoInitializeExempts)
+#pragma alloc_text(PAGE, ExtInitializeExemptionEngine)
 #endif
 
 /**************************************************/
@@ -27,9 +28,14 @@
 
 /*
  * 排除子系统唯一全局实例。各组件上下文内嵌于此，
- * 组件函数均以 PEXEMPT_ENGINE 为首参访问。
+ * 2026-09-24 单例化：组件函数不再显式传递 PWKD_EXEMPTION_ENGINE，
+ * 实现内部直接经 &WkdExempts 取用本实例。
+ * 扩展名注册表（ExemptExtension.c）的 WkdExtRegistry* 声明经私有头
+ * ExemptsInternal.h 提供（2026-09-22 实现独立后静态前向声明撤销）。
  */
-static EXEMPT_ENGINE WkdExempts;
+/* 2026-09-23 修复：原 static 改为全局（跨编译单元 extern）——
+ * ExemptExtension.c 等组件经 ExemptsInternal.h 的 extern 声明访问 */
+WKD_EXEMPTION_ENGINE WkdExempts;
 
 /**************************************************/
 /*              清理线程（门面自建 60s 周期）        */
@@ -44,17 +50,21 @@ ExemptpCleanupThread(
 Routine Description:
     门面自建独立过期清理线程：每 60s 调用一次 ExemptsMgrCleanupExpired。
     职责单一，与 AnalysisEngine 维护线程无逻辑关联。
+    2026-09-24 单例化：线程体直接引用 WkdExempts 全局，Context 仅保留
+    PsCreateSystemThread 回调签名兼容。
 
 Arguments:
-    Context - PEXEMPT_ENGINE（门面全局结构体）。
+    Context - 未使用（单例化后保留回调签名兼容）。
 
 Return Value:
     无。
 --*/
 {
-    PEXEMPT_ENGINE system = (PEXEMPT_ENGINE)Context;
+    PWKD_EXEMPTION_ENGINE system = &WkdExempts;
     LARGE_INTEGER interval;
     NTSTATUS waitStatus;
+
+    UNREFERENCED_PARAMETER(Context);
 
     interval.QuadPart = -((LONGLONG)EXEMPT_CLEANUP_INTERVAL_MS * 10000LL);
 
@@ -70,7 +80,7 @@ Return Value:
             break;  /* 停止信号 → 退出线程 */
         }
 
-        ExemptsMgrCleanupExpired(system);
+        ExemptsMgrCleanupExpired();
     }
 
     PsTerminateSystemThread(STATUS_SUCCESS);
@@ -125,7 +135,7 @@ ExemptpStopCleanupThread(
 
 _Use_decl_annotations_
 NTSTATUS
-CoInitializeExempts(
+ExtInitializeExemptionEngine(
     VOID
     )
 /*++
@@ -160,24 +170,36 @@ Return Value:
     }
 
     /*
-     * 分段清零组件上下文（Manager/Pid），消除对结构体字段顺序的依赖。
+     * 分段清零组件上下文（四表/Pid），消除对结构体字段顺序的依赖。
      * State/Enabled/RundownRef 位于结构体头部，不在此清零范围。
+     * 2026-09-25：原 RtlZero(&WkdExempts.Manager) 随 EXEMPT_MANAGER 拆除
+     * 改为四表逐一分段清零（语义等价，四表平铺进 ENGINE）。
      */
-    RtlZeroMemory(&WkdExempts.Manager, sizeof(EXEMPT_MANAGER));
-    RtlZeroMemory(&WkdExempts.PidContext, sizeof(EXEMPT_PID_CONTEXT));
+    RtlZeroMemory(&WkdExempts.PathHashMap, sizeof(WkdExempts.PathHashMap));
+    RtlZeroMemory(&WkdExempts.ExtensionHashMap, sizeof(WkdExempts.ExtensionHashMap));
+    RtlZeroMemory(&WkdExempts.ProcessHashMap, sizeof(WkdExempts.ProcessHashMap));
+    RtlZeroMemory(&WkdExempts.PidHashMap, sizeof(WkdExempts.PidHashMap));
+    RtlZeroMemory(&WkdExempts.PidContext, sizeof(WKD_PID_EXEMPTION));
 
     ExInitializeRundownProtection(&WkdExempts.RundownRef);
     KeInitializeEvent(&WkdExempts.CleanupStopEvent, NotificationEvent, FALSE);
     WkdExempts.CleanupThread = NULL;
 
-    status = CopInitializeExemptMgr(&WkdExempts);
+    status = CopInitializeExemptMgr();
     if (!NT_SUCCESS(status)) {
         goto Cleanup;
     }
 
-    status = CopInitializeExemptPid(&WkdExempts);
+    status = ExtpInitializePidExemption();
     if (!NT_SUCCESS(status)) {
-        ExemptsMgrShutdown(&WkdExempts);
+        ExemptsMgrShutdown();
+        goto Cleanup;
+    }
+
+    status = ExtInitializeExtensionExemption();
+    if (!NT_SUCCESS(status)) {
+        ExemptPidShutdown();
+        ExemptsMgrShutdown();
         goto Cleanup;
     }
 
@@ -186,7 +208,7 @@ Return Value:
     MemoryBarrier();
     InterlockedExchange(&WkdExempts.State, EXEMPT_STATE_READY);
 
-    CoLoadDefaultExempts(&WkdExempts);
+    ExtSeedExemptedPaths();
     ExemptpStartCleanupThread();
 
     return STATUS_SUCCESS;
@@ -235,8 +257,11 @@ Return Value:
     /* 排空所有在途查询（IsPathExcluded/IsProcessExcluded/IsProcessTrusted） */
     ExWaitForRundownProtectionRelease(&WkdExempts.RundownRef);
 
-    ExemptPidShutdown(&WkdExempts);
-    ExemptsMgrShutdown(&WkdExempts);
+    ExemptPidShutdown();
+    ExemptsMgrShutdown();
+
+    /* 扩展名注册表哈希：rundown 已排空（无在途查询/注册），释放安全 */
+    WkdExtRegistryCleanup();
 
     InterlockedExchange(&WkdExempts.State, EXEMPT_STATE_UNINITIALIZED);
 }
@@ -247,7 +272,7 @@ Return Value:
 
 _Use_decl_annotations_
 EXEMPT_VERDICT
-CoEvaluateProcessExemption(
+CoExemptProcessEvaluation(
     _In_ PWKD_PROCESS WkdProcess,
     _Out_opt_ PEXEMPT_REASON Reason
     )
@@ -270,12 +295,8 @@ Return Value:
 {
     EXEMPT_REASON retReason = ExemptReason_None;
 
-    if (!WkdProcess) {
-        return ExemptVerdict_NotTrusted;
-    }
-    if (Reason) {
-        *Reason = ExemptReason_None;
-    }
+    if (!WkdProcess) return ExemptVerdict_NotTrusted;
+    if (Reason) *Reason = ExemptReason_None;
 
     /*
      * 步骤 0: EDR 自身组件完全可信（自保护前提）。
@@ -305,7 +326,7 @@ Return Value:
         WkdProcess->Core.ImagePath->Length > 0) {
 
         /*  ImagePath已经经过标准化为Dos风格且小写*/
-        if (CopCheckPathExempted(&WkdExempts, WkdProcess->Core.ImagePath, NULL)) {
+        if (CopCheckPathExempted(WkdProcess->Core.ImagePath, NULL)) {
             retReason = ExemptReason_PathExclusion;
             goto Cleanup;
         }
@@ -313,7 +334,7 @@ Return Value:
         {
             UNICODE_STRING basename = { 0 };
             if (NT_SUCCESS(CoGetBasenameFromPath(WkdProcess->Core.ImagePath, &basename)) &&
-                CopCheckProcessExemptedByIdOrName(&WkdExempts, WkdProcess->Core.ProcessId, &basename)) {
+                CopCheckProcessExemptedByIdOrName(WkdProcess->Core.ProcessId, &basename)) {
                 retReason = ExemptReason_ProcessNameMatch;
                 goto Cleanup;
             }
@@ -323,7 +344,7 @@ Return Value:
     /*
      * 步骤 2: TrustedPID 位图（进程创建回调 CoExemptCreatedProcess 已播种）。
      */
-    if (ExemptPidIsTrusted(&WkdExempts, WkdProcess->Core.ProcessId)) {
+    if (ExtpShouldTrutProcessByProcessId(WkdProcess->Core.ProcessId)) {
         retReason = ExemptReason_PidExclusion;
         goto Cleanup;
     }
@@ -373,7 +394,7 @@ Return Value:
         return STATUS_REQUEST_ABORTED;
     }
 
-    *Exempt = CopExemptCreatedProcessInternal(&WkdExempts, ProcessId, ParentProcessId, ImagePath);
+    *Exempt = CopExemptCreatedProcessInternal(ProcessId, ParentProcessId, ImagePath);
 
     ExReleaseRundownProtection(&WkdExempts.RundownRef);
     return STATUS_SUCCESS;
@@ -396,23 +417,23 @@ Return Value:
     无。
 --*/
 {
-    ExemptPidOnProcessTerminate(&WkdExempts, ProcessId);
-    ExemptsMgrReapPidOnExit(&WkdExempts, ProcessId);
+    ExemptPidOnProcessTerminate(ProcessId);
+    ExemptsMgrReapPidOnExit(ProcessId);
 }
 
 /**************************************************/
 /*                  热路径查询                     */
 /**************************************************/
 
-_IRQL_requires_max_(APC_LEVEL)
+_Use_decl_annotations_
 BOOLEAN
-ExemptsIsProcessTrusted(
+ExtShouldTrutProcess(
     _In_ HANDLE ProcessId
     )
 /*++
 Routine Description:
     热路径 O(1) 可信查询（门面转发）。持全局 rundown 保护后
-    调 ExemptPidIsTrusted（低 PID 位图无锁原子读 / 高 PID 哈希集锁读）。
+    调 ExtpShouldTrutProcessByProcessId（低 PID 位图无锁原子读 / 高 PID 哈希集锁读）。
     被 Filter/ObjectNotify/ThreadNotify/SyscallHijack 直调，签名不变。
 
 Arguments:
@@ -422,24 +443,15 @@ Return Value:
     TRUE 进程可信（排除）。
 --*/
 {
-    BOOLEAN trusted = FALSE;
-
-    /*
-     * 子系统未就绪（初始化失败/已关闭）时返回 FALSE，
-     * 避免触碰未初始化的 rundown 保护。
-     */
-    if (ReadAcquire(&WkdExempts.State) != EXEMPT_STATE_READY) {
-        return FALSE;
-    }
+    BOOLEAN trusted;
 
     if (!ExAcquireRundownProtection(&WkdExempts.RundownRef)) {
         return FALSE;
     }
 
-    trusted = ExemptPidIsTrusted(&WkdExempts, ProcessId);
+    trusted = ExtpShouldTrutProcessByProcessId(ProcessId);
 
     ExReleaseRundownProtection(&WkdExempts.RundownRef);
-
     return trusted;
 }
 
@@ -457,7 +469,7 @@ ExemptsAddPathExclusion(
     )
 /*++
 Routine Description:
-    添加路径排除（门面转发 CopAddExemptedPath）。
+    添加路径排除（门面转发 ExtpRegisterExemptedPath）。
 
 Arguments:
     Path       - 排除路径。
@@ -469,7 +481,7 @@ Return Value:
     STATUS_INSUFFICIENT_RESOURCES / STATUS_OBJECT_NAME_COLLISION。
 --*/
 {
-    return CopAddExemptedPath(&WkdExempts, Path, Flags, TTLSeconds);
+    return ExtpRegisterExemptedPath(Path, Flags, TTLSeconds);
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -488,7 +500,7 @@ Return Value:
     TRUE 已移除。
 --*/
 {
-    return ExemptsMgrRemovePathExclusion(&WkdExempts, Path);
+    return ExemptsMgrRemovePathExclusion(Path);
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -511,7 +523,7 @@ Return Value:
     STATUS_INSUFFICIENT_RESOURCES / STATUS_OBJECT_NAME_COLLISION。
 --*/
 {
-    return ExemptsMgrAddExtensionExclusion(&WkdExempts, Extension, Flags);
+    return ExemptsMgrAddExtensionExclusion(Extension, Flags);
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -530,7 +542,7 @@ Return Value:
     TRUE 已移除。
 --*/
 {
-    return ExemptsMgrRemoveExtensionExclusion(&WkdExempts, Extension);
+    return ExemptsMgrRemoveExtensionExclusion(Extension);
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -553,7 +565,7 @@ Return Value:
     STATUS_INSUFFICIENT_RESOURCES / STATUS_OBJECT_NAME_COLLISION。
 --*/
 {
-    return ExemptsMgrAddProcessExclusion(&WkdExempts, ProcessName, Flags);
+    return ExemptsMgrAddProcessExclusion(ProcessName, Flags);
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -572,7 +584,7 @@ Return Value:
     TRUE 已移除。
 --*/
 {
-    return ExemptsMgrRemoveProcessExclusion(&WkdExempts, ProcessName);
+    return ExemptsMgrRemoveProcessExclusion(ProcessName);
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -596,14 +608,14 @@ Return Value:
 {
     NTSTATUS status;
 
-    status = ExemptsMgrAddPidExclusion(&WkdExempts, ProcessId, TTLSeconds);
+    status = ExemptsMgrAddPidExclusion(ProcessId, TTLSeconds);
 
     /*
      * 同步播种热路径位图：修复"仅 ALPC PID 规则时热路径
-     * ExemptsIsProcessTrusted 不信任该 PID"的缺口。
+     * ExtShouldTrutProcess 不信任该 PID"的缺口。
      */
     if (NT_SUCCESS(status)) {
-        ExemptPidMarkTrusted(&WkdExempts, ProcessId);
+        ExemptPidMarkTrusted(ProcessId);
     }
 
     return status;
@@ -625,7 +637,7 @@ Return Value:
     TRUE 已移除。
 --*/
 {
-    return ExemptsMgrRemovePidExclusion(&WkdExempts, ProcessId);
+    return ExemptsMgrRemovePidExclusion(ProcessId);
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -644,5 +656,6 @@ Return Value:
     无。
 --*/
 {
-    ExemptsMgrClearExclusions(&WkdExempts, Type);
+    ExemptsMgrClearExclusions(Type);
 }
+

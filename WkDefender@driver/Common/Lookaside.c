@@ -4,7 +4,7 @@
     Copyright (c) WkDefender Team
 --*/
 
-#include "Lookaside.h"
+#include "../Include/Common/Lookaside.h"   /* 2026-09-22 公共头提升至 Include 层级 */
 #include "ExportParser.h"   /* pfnExFreeToPagedLookasideList / pfnExFreeToNPagedLookasideList */
 
 /* ============================================================================
@@ -207,23 +207,32 @@ WkdLookasideFree(
 }
 
 /* ============================================================================
- * 诊断统计
+ * 诊断统计（私有：2026-09-22 无外部消费者，声明自公共头撤出，static 私有化）
  * ============================================================================ */
 
-_Use_decl_annotations_
+//
+// 获取当前已分配计数（无锁快照，诊断/统计用；当前无消费者，私有保留）
+//
+_IRQL_requires_max_(APC_LEVEL)
+static
 LONG
 WkdLookasideGetActiveAllocated(
-    const PWKD_LOOKASIDE Lookaside
+    _In_ const PWKD_LOOKASIDE Lookaside
     )
 {
     NT_ASSERT(Lookaside != NULL);
     return Lookaside->ActiveAllocated;
 }
 
-_Use_decl_annotations_
+//
+// 重置统计计数器（仅重置 TotalAllocated/PeakAllocated，不重置 ActiveAllocated；
+// 当前无消费者，私有保留）
+//
+_IRQL_requires_(PASSIVE_LEVEL)
+static
 VOID
 WkdLookasideResetStats(
-    PWKD_LOOKASIDE Lookaside
+    _Inout_ PWKD_LOOKASIDE Lookaside
     )
 {
     NT_ASSERT(Lookaside != NULL);

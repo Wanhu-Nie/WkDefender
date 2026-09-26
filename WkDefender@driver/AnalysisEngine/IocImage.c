@@ -117,7 +117,7 @@ IocImgpIsPathSuspicious(
 --*/
 {
     if (ImagePath == NULL) return FALSE;
-    for (ULONG i = 0; i < RTL_NUMBER_OF(g_IocSuspiciousPaths); i++) {
+    for (ULONG i = 0; i < ARRAYSIZE(g_IocSuspiciousPaths); i++) {
         if (IocImgpFindSubstrCI(ImagePath, g_IocSuspiciousPaths[i])) {
             return TRUE;
         }
@@ -135,7 +135,7 @@ IocImgpIsMasqueradingName(
 --*/
 {
     if (FileName == NULL) return FALSE;
-    for (ULONG i = 0; i < RTL_NUMBER_OF(g_IocSystemDllNames); i++) {
+    for (ULONG i = 0; i < ARRAYSIZE(g_IocSystemDllNames); i++) {
         if (IocImgpEqualsCI(FileName, g_IocSystemDllNames[i])) {
             return TRUE;
         }
@@ -160,7 +160,7 @@ IocImgpDetectMasquerade(
     if (FileName == NULL) return IOC_IMG_MASQ_NONE;
     fileLen = wcslen(FileName);
 
-    for (ULONG i = 0; i < RTL_NUMBER_OF(g_IocSystemDllNames); i++) {
+    for (ULONG i = 0; i < ARRAYSIZE(g_IocSystemDllNames); i++) {
         SIZE_T sysLen = wcslen(g_IocSystemDllNames[i]);
 
         /* 精确匹配（大小写不敏感） */
@@ -348,61 +348,6 @@ Cleanup:
 // ============================================================================
 
 //
-// [死代码][SS ImageNotify.c:3655-3713 对齐] Shannon 熵近似
-// 不接入原因：wkd 活代码用简化熵（uniqueFactor+distFactor, 0-1000 尺度），
-// 线格式 WKD_IMG_PE_BASIC 保持一致；本函数为 SS 原算法功能面覆盖（0-800 尺度）。
-//
-static
-ULONG
-IocImgpCalculateSectionEntropy(
-    _In_reads_bytes_(Size) PUCHAR Data,
-    _In_ ULONG Size
-    )
-{
-    ULONG byteCount[256] = { 0 };
-    ULONG entropy = 0;
-    ULONG i;
-
-    if (Data == NULL || Size == 0) {
-        return 0;
-    }
-
-    /* __try { */
-        /* 统计字节频次 */
-        for (i = 0; i < Size; i++) {
-            byteCount[Data[i]]++;
-        }
-
-        /* 简化 Shannon 熵近似 ×100 */
-        for (i = 0; i < 256; i++) {
-            if (byteCount[i] > 0) {
-                ULONG probability = (byteCount[i] * 10000) / Size;
-
-                if (probability > 0 && probability < 10000) {
-                    ULONG logApprox = 0;
-                    ULONG temp = probability;
-
-                    while (temp > 0) {
-                        logApprox++;
-                        temp >>= 1;
-                    }
-
-                    entropy += (probability * logApprox) / 10000;
-                }
-            }
-        }
-    /* } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
-    } */
-
-    /* 归一化到 0-800（8 bit × 100） */
-    if (entropy > 800) {
-        entropy = 800;
-    }
-    return entropy;
-}
-
-//
 // [死代码][SS ImageNotify.c:3718-3781 对齐] 镜像哈希计算（SHA256/SHA1/MD5）
 // 不接入原因：wkd 驱动无 BCrypt(CNG) 封装，哈希归 agent（架构决策 #30）。
 //   agent 侧：IocScanner_ComputeFileHashMulti（多算法）+ ScanManager 缓存。
@@ -415,9 +360,9 @@ IocImgpCalculateSectionEntropy(
 // 不接入原因：依赖哈希比对，归 agent（SQLite 脆弱驱动表 + 信誉）。
 //
 // [死代码][SS ImageNotify.c:2077-2096 对齐] 排除子系统三查
-// 不接入原因：wkd 排除判定经 ProcessMonitor 创建路径 CoEvaluateProcessExemption
+// 不接入原因：wkd 排除判定经 ProcessMonitor 创建路径 CoExemptProcessEvaluation
 //   统一完成（路径/进程名/PID/父继承/EDR 自保护），镜像加载路径不重复判定；
-//   门面文件为 Common/Exempts/Exempts.c。
+//   门面文件为 Exempts/ExemptExtension.c。
 //
 // [死代码][SS ImageNotify.c:2344-2379 对齐] AppControl 镜像判定
 // 不接入原因：IocAppControl 存根态（IocAcEnabled 默认关），接线见

@@ -450,7 +450,7 @@ CoInitializeExportParser(
     // 统一 for 循环：逐条解析静态映射表（按名 + 特征码）。
     // 辅助定位函数（宿主）仅为特征码条目属性，无独立导出指针，随条目标记。
     //
-    for (ULONG i = 0; i < RTL_NUMBER_OF(g_ExportTable); i++) {
+    for (ULONG i = 0; i < ARRAYSIZE(g_ExportTable); i++) {
         status = CoExportFunctionAddress(&g_ExportTable[i]);
         if (NT_SUCCESS(status)) resolved++;
         else failed++;
@@ -458,7 +458,7 @@ CoInitializeExportParser(
 
     g_ExportParser.State = EXPORT_PARSER_STATE_RESOLVED;
     g_ExportParser.Table = g_ExportTable;
-    g_ExportParser.TableSize = RTL_NUMBER_OF(g_ExportTable);
+    g_ExportParser.TableSize = ARRAYSIZE(g_ExportTable);
     g_ExportParser.ResolvedCount = resolved;
     g_ExportParser.FailedCount = failed;
 

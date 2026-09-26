@@ -830,7 +830,7 @@ RgpAnalyzeRegistryPersistence(
                 }
 
                 s = RtlStringCchPrintfW(
-                    descBuf, RTL_NUMBER_OF(descBuf),
+                    descBuf, ARRAYSIZE(descBuf),
                     L"Registry persistence/security: %wZ (PID=%lu, Type=%lu, DataSize=%lu)",
                     RegistryPath, HandleToULong(ProcessId),
                     DataType, captureSize);
@@ -1480,13 +1480,11 @@ RgpUpdateRegistryConfig(
         return;
     }
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Protector->ConfigLock);
+    WkdAcquirePushLockExclusive(&Protector->ConfigLock);
 
     RtlCopyMemory(&Protector->Config, Config, sizeof(WKD_RG_CONFIG));
 
-    ExReleasePushLockExclusive(&Protector->ConfigLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Protector->ConfigLock);
 }
 
 /*++
@@ -1511,13 +1509,11 @@ RgpGetRegistryConfig(
         return;
     }
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Protector->ConfigLock);
+    WkdAcquirePushLockShared(&Protector->ConfigLock);
 
     RtlCopyMemory(Config, &Protector->Config, sizeof(WKD_RG_CONFIG));
 
-    ExReleasePushLockShared(&Protector->ConfigLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Protector->ConfigLock);
 }
 
 /* ============================================================================

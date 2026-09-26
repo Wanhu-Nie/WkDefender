@@ -378,7 +378,7 @@ typedef struct _HS_TRACKER {
     ULONG               HashBucketCount;
 
     /* lookaside */
-    NPAGED_LOOKASIDE_LIST HandleEntryLookaside;
+    NPAGED_LOOKASIDE_LIST HandleLookaside;
     NPAGED_LOOKASIDE_LIST ProcessHandlesLookaside;
     NPAGED_LOOKASIDE_LIST DuplicationLookaside;
     BOOLEAN             LookasideInitialized;

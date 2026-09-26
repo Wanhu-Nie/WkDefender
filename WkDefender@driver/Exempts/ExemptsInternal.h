@@ -1,34 +1,60 @@
 ﻿/**************************************************/
 /*  WkDefender — 排除子系统内部接口                 */
 /*                                                   */
-/*  私有头文件：仅 Exempts 子系统的 4 个 .c 编译单元  */
-/*  包含。集中定义 EXEMPT_ENGINE 全局结构体与各组件  */
+/*  私有头文件：仅 Exempts 子系统的 5 个 .c 编译单元  */
+/*  包含。集中定义 WKD_EXEMPTION_ENGINE 全局结构体与各组件  */
 /*  上下文，实现"门面集中持有各组件状态 + 全局 rundown */
-/*  保护"。外部模块只依赖 Exempts.h（门面接口）。     */
+/*  保护"。外部模块只依赖 Include\Exempts.h（唯一公共头）。 */
 /*                                                   */
 /*  职责划分:                                        */
 /*    Exempts.c          — 门面/管理引擎（唯一对外） */
 /*    ExemptsManager.c   — 纯存储仓库（四表规则）    */
 /*    ExemptPid.c        — PID 信任状态 + 判定逻辑   */
 /*    ExemptPath.c       — 无状态路径算法            */
+/*    ExemptExtension.c  — 扩展名注册表实现（内部私有逻辑，*/
+/*                         对外接口经 Include\Exempts.h 公共头） */
 /**************************************************/
 
 #ifndef WKD_EXEMPT_INTERNAL_H
 #define WKD_EXEMPT_INTERNAL_H
 
-#include "Exempts.h"
-
-#include <ntifs.h>
+#include <ntifs.h>          /* 2026-09-23 修复：必须先于 Exempts.h（→ntddk.h→wdm.h 链），
+                             * 保证 _NTIFS_INCLUDED_ 先行定义 → wdm.h 的 PEPROCESS/PETHREAD
+                             * 走 _KPROCESS/_KTHREAD 分支；否则先 wdm.h else 分支
+                             * （_EPROCESS* / _ETHREAD*）再 ntifs.h L85/86 重定义 → C2371 */
 #include <ntddk.h>
 #include <ntstrsafe.h>
-#include "../Utils.h"
-#include "../HashMap.h"                     /* WKD_HASH_MAP（PathHashMap 存储） */
+
+#include "../Include/Exempts.h"        /* 门面（置于 ntifs.h 之后，2026-09-23） */
+#include "../Common/Utils.h"
+#include "../Common/HashMap.h"              /* WKD_HASH_MAP（PathHashMap 存储） */
+#include "../Include/FileUtils.h"           /* CoNormalizeDosPath（2026-09-23 迁移至 FileUtils.c，ExemptsManager.c 经本头使用） */
+
+/* ============================================================================
+ * 扩展名注册表实现内部接口（ExemptExtension.c 承载）
+ * ============================================================================ */
+
+/* 生命周期（门面 ExtInitializeExemptionEngine / ExemptsCleanup 编排调用）：
+ *   Initialize = 建哈希表 + 静态权威表种子灌入（失败内部回退释放）；
+ *   Cleanup = CoFreeHashMap（仅 ExemptsCleanup 排空 Rundown 后调用）。 */
+_IRQL_requires_(PASSIVE_LEVEL)
+_Must_inspect_result_
+NTSTATUS
+ExtInitializeExtensionExemption(
+    VOID
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+WkdExtRegistryCleanup(
+    VOID
+    );
 
 /* ============================================================================
  * 内部常量
  * ============================================================================ */
 
-/* 子系统状态机（集中于 EXEMPT_ENGINE.State，组件不再各自持有） */
+/* 子系统状态机（集中于 WKD_EXEMPTION_ENGINE.State，组件不再各自持有） */
 #define EXEMPT_STATE_UNINITIALIZED   0
 #define EXEMPT_STATE_INITIALIZING     1
 #define EXEMPT_STATE_READY            2
@@ -49,7 +75,6 @@
 /* 规则哈希桶（迁移到 WKD_HASH_MAP 后仅保留桶数配置） */
 #define EXEMPT_EXTENSION_HASH_BUCKETS      32      /* 扩展名哈希桶数 */
 #define EXEMPT_PROCESS_HASH_BUCKETS        64      /* 进程名哈希桶数 */
-#define EXEMPT_PID_HASH_BUCKETS            64      /* PID 哈希桶数 */
 
 /* TrustedPID 引擎 */
 #define EXEMPT_PID_BITMAP_LIMIT            65536   /* 位图覆盖 PID 上限 */
@@ -117,17 +142,11 @@ typedef struct _EXEMPT_PID_EXCLUSION {
 #pragma pack(pop)
 
 /* ============================================================================
- * 排除管理器（纯存储仓库）
- *   — 四表规则数据统一存储于 WKD_HASH_MAP（读共享/写独占）
- *   — 不再持有 rundown / 状态机 / 清理线程（这些归 EXEMPT_ENGINE）
+ * 四表规则仓库（2026-09-25：原 EXEMPT_MANAGER 包装盒拆除，四张 HashMap
+ *   直接平铺进 WKD_EXEMPTION_ENGINE——Manager 层无锁/无线程/无状态，
+ *   纯 passthrough 层级；扁平化后组件 Mgr 指针直指 &WkdExempts，
+ *   访问表达式 Mgr->XxxHashMap 语义不变）
  * ============================================================================ */
-
-typedef struct _EXEMPT_MANAGER {
-    WKD_HASH_MAP PathHashMap;       // key=归一化小写路径（去尾斜杠），value=PEXEMPT_PATH
-    WKD_HASH_MAP ExtensionHashMap;  // key=归一化小写扩展名，value=PEXEMPT_EXTENSION_EXCLUSION
-    WKD_HASH_MAP ProcessHashMap;    // key=归一化小写进程名，value=PEXEMPT_PROCESS_EXCLUSION
-    WKD_HASH_MAP PidHashMap;        // key=8 字节 HANDLE，value=PEXEMPT_PID_EXCLUSION
-} EXEMPT_MANAGER, *PEXEMPT_MANAGER;
 
 /* ============================================================================
  * TrustedPID 引擎（信任状态 + 判定逻辑）
@@ -151,7 +170,7 @@ typedef struct _EXEMPT_PID_BUCKET {
     LONG EntryCount;
 } EXEMPT_PID_BUCKET, *PEXEMPT_PID_BUCKET;
 
-typedef struct _EXEMPT_PID_CONTEXT {
+typedef struct _WKD_PID_EXEMPTION {
     PULONG TrustedBitmap;           /* 全部可信 PID（无锁原子读） */
     PULONG InheritBitmap;           /* 可继承信任 PID（无锁原子读） */
     PUCHAR InheritDepthMap;         /* 低 PID 继承深度表（每 PID 1 字节） */
@@ -162,27 +181,40 @@ typedef struct _EXEMPT_PID_CONTEXT {
     volatile LONG ActiveRecords;     /* 近似可信 PID 计数 */
     BOOLEAN EnableInheritance;      /* 继承开关 */
     UINT8 Reserved[3];
-} EXEMPT_PID_CONTEXT, *PEXEMPT_PID_CONTEXT;
+} WKD_PID_EXEMPTION, *PWKD_PID_EXEMPTION;
 
 /* ============================================================================
  * 子系统全局结构体（门面 Exempts.c 持有唯一实例）
  *   集中记录各组件状态 + 全局 rundown 保护 + 清理线程。
  * ============================================================================ */
 
-typedef struct _EXEMPT_ENGINE {
+typedef struct _WKD_EXEMPTION_ENGINE {
     volatile LONG State;            /* 子系统状态机（EXEMPT_STATE_*） */
     BOOLEAN Enabled;                /* 启用标志 */
     EX_RUNDOWN_REF RundownRef;      /* 全局关闭排空保护 */
 
-    EXEMPT_MANAGER Manager;        /* 内嵌存储仓库（四表规则） */
-    EXEMPT_PID_CONTEXT PidContext;      /* 内嵌 TrustedPID 引擎 */
+    /* 四表规则仓库（2026-09-25 原 EXEMPT_MANAGER.Manager 扁平化入位，
+     * 组件 Mgr 指针直指 &WkdExempts，访问表达式语义不变） */
+    WKD_HASH_MAP PathHashMap;       // key=归一化小写路径（去尾斜杠），value=PEXEMPT_PATH
+    WKD_HASH_MAP ExtensionHashMap;  // key=归一化小写扩展名，value=PEXEMPT_EXTENSION_EXCLUSION
+    WKD_HASH_MAP ProcessHashMap;    // key=归一化小写进程名，value=PEXEMPT_PROCESS_EXCLUSION
+    WKD_HASH_MAP PidHashMap;        // key=8 字节 HANDLE，value=PEXEMPT_PID_EXCLUSION
+
+    WKD_PID_EXEMPTION PidContext;      /* 内嵌 TrustedPID 引擎 */
 
     HANDLE CleanupThread;           /* 门面自建 60s 清理线程句柄 */
     KEVENT CleanupStopEvent;        /* 清理线程停止事件 */
-} EXEMPT_ENGINE, *PEXEMPT_ENGINE;
+} WKD_EXEMPTION_ENGINE, *PWKD_EXEMPTION_ENGINE;
+
+/* 唯一全局实例（Exempts.c 定义；2026-09-23 起 extern 供 ExemptExtension.c 等
+ * 组件经 ExAcquireRundownProtection(&WkdExempts.RundownRef) 访问；
+ * 2026-09-24 单例化：组件函数不再显式传递 PWKD_EXEMPTION_ENGINE，实现内部
+ * 直接经 &WkdExempts 取用全局状态） */
+extern WKD_EXEMPTION_ENGINE WkdExempts;
 
 /* ============================================================================
- * 组件函数原型（全部参数化 PEXEMPT_ENGINE，由门面持有并传入）
+ * 组件函数原型（2026-09-24 单例化：已移除 PWKD_EXEMPTION_ENGINE 形参，
+ * 组件实现经 &WkdExempts 直取全局状态）
  * ============================================================================ */
 
 //---------------------------------------------------------------------------
@@ -193,19 +225,18 @@ _IRQL_requires_(PASSIVE_LEVEL)
 _Must_inspect_result_
 NTSTATUS
 CopInitializeExemptMgr(
-    _Inout_ PEXEMPT_ENGINE Engine
+    VOID
     );
 
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID
 ExemptsMgrShutdown(
-    _Inout_ PEXEMPT_ENGINE Engine
+    VOID
     );
 
 _IRQL_requires_max_(APC_LEVEL)
 BOOLEAN
 CopCheckPathExempted(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ PCUNICODE_STRING FilePath,
     _In_opt_ PCUNICODE_STRING Extension
     );
@@ -213,7 +244,6 @@ CopCheckPathExempted(
 _IRQL_requires_max_(APC_LEVEL)
 BOOLEAN
 CopCheckProcessExemptedByIdOrName(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ HANDLE ProcessId,
     _In_opt_ PCUNICODE_STRING ProcessName
     );
@@ -221,8 +251,7 @@ CopCheckProcessExemptedByIdOrName(
 _IRQL_requires_(PASSIVE_LEVEL)
 _Must_inspect_result_
 NTSTATUS
-CopAddExemptedPath(
-    _In_ PEXEMPT_ENGINE Engine,
+ExtpRegisterExemptedPath(
     _In_ PCUNICODE_STRING Path,
     _In_ UINT8 Flags,
     _In_ ULONG TTLSeconds
@@ -232,7 +261,6 @@ _IRQL_requires_(PASSIVE_LEVEL)
 _Must_inspect_result_
 NTSTATUS
 ExemptsMgrAddExtensionExclusion(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ PCUNICODE_STRING Extension,
     _In_ UINT8 Flags
     );
@@ -241,7 +269,6 @@ _IRQL_requires_(PASSIVE_LEVEL)
 _Must_inspect_result_
 NTSTATUS
 ExemptsMgrAddProcessExclusion(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ PCUNICODE_STRING ProcessName,
     _In_ UINT8 Flags
     );
@@ -250,7 +277,6 @@ _IRQL_requires_(PASSIVE_LEVEL)
 _Must_inspect_result_
 NTSTATUS
 ExemptsMgrAddPidExclusion(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ HANDLE ProcessId,
     _In_opt_ ULONG TTLSeconds
     );
@@ -258,55 +284,49 @@ ExemptsMgrAddPidExclusion(
 _IRQL_requires_(PASSIVE_LEVEL)
 BOOLEAN
 ExemptsMgrRemovePathExclusion(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ PCUNICODE_STRING Path
     );
 
 _IRQL_requires_(PASSIVE_LEVEL)
 BOOLEAN
 ExemptsMgrRemoveExtensionExclusion(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ PCUNICODE_STRING Extension
     );
 
 _IRQL_requires_(PASSIVE_LEVEL)
 BOOLEAN
 ExemptsMgrRemoveProcessExclusion(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ PCUNICODE_STRING ProcessName
     );
 
 _IRQL_requires_(PASSIVE_LEVEL)
 BOOLEAN
 ExemptsMgrRemovePidExclusion(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ HANDLE ProcessId
     );
 
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID
 ExemptsMgrClearExclusions(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ EXEMPT_RULE_TYPE Type
     );
 
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID
-CoLoadDefaultExempts(
-    _In_ PEXEMPT_ENGINE Engine
+ExtSeedExemptedPaths(
+    VOID
     );
 
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID
 ExemptsMgrCleanupExpired(
-    _In_ PEXEMPT_ENGINE Engine
+    VOID
     );
 
 // 进程退出回收：移除 PID 表中 ExpireTime==0（TTL=0，"进程退出前有效"）的条目
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID
 ExemptsMgrReapPidOnExit(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ HANDLE ProcessId
     );
 
@@ -317,21 +337,20 @@ ExemptsMgrReapPidOnExit(
 _IRQL_requires_(PASSIVE_LEVEL)
 _Must_inspect_result_
 NTSTATUS
-CopInitializeExemptPid(
-    _Inout_ PEXEMPT_ENGINE Engine
+ExtpInitializePidExemption(
+    VOID
     );
 
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID
 ExemptPidShutdown(
-    _Inout_ PEXEMPT_ENGINE Engine
+    VOID
     );
 
 // 进程创建播种判定（路径排除 → 进程名排除 → 父继承），命中写可信位图
 _IRQL_requires_(PASSIVE_LEVEL)
 BOOLEAN
 CopExemptCreatedProcessInternal(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ HANDLE ProcessId,
     _In_opt_ HANDLE ParentProcessId,
     _In_opt_ PCUNICODE_STRING ImagePath
@@ -340,15 +359,13 @@ CopExemptCreatedProcessInternal(
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID
 ExemptPidOnProcessTerminate(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ HANDLE ProcessId
     );
 
 // 热路径可信查询（门面持全局 rundown 后调用，内部无锁/轻锁）
 _IRQL_requires_max_(APC_LEVEL)
 BOOLEAN
-ExemptPidIsTrusted(
-    _In_ PEXEMPT_ENGINE Engine,
+ExtpShouldTrutProcessByProcessId(
     _In_ HANDLE ProcessId
     );
 
@@ -356,7 +373,6 @@ ExemptPidIsTrusted(
 _IRQL_requires_max_(APC_LEVEL)
 VOID
 ExemptPidMarkTrusted(
-    _In_ PEXEMPT_ENGINE Engine,
     _In_ HANDLE ProcessId
     );
 

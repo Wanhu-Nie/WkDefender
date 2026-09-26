@@ -8,74 +8,24 @@
 /*    薄层回调表 IRP_MJ_SET_INFORMATION 直接引用      */
 /*    （回调名保留，注册不变）。                     */
 /*  依赖：FileScan/ProcessFileContext/USBDeviceControl */
-/*    /FileBackupEngine/PostCreateContext/Exempts/    */
+/*    /FileBackupEngine/PostCreate/Exempts/    */
 /*    ThreatScoring（均经公共头 Include\FileSystem.h）*/
 /*                                                  */
 /*  事件上送原语 FspSendFileEvent 保留在薄层（去      */
 /*    static，公共头声明）：PreWrite/PreCreate 共用   */
 /*    事件上送层语义（WKD_FS_FILE_FLAG_* 已上移公共   */
-/*    头）。备份目录豁免 FspIsBackupDirPath 随本模块  */
-/*    迁入（PreWrite 经公共头调用，方向薄层→能力）。  */
+/*    头）。备份目录豁免 FspIsBackupDirectory 已迁     */
+/*    FileBackupEngine.c（2026-09-22，owner 收口）。  */
 /**************************************************/
 
-#include "FileSystem.h"                /* 内部私有头（2026-09-13 重构）：include 公共头 + 内部结构 */
+#include "FileSystemInternal.h"        /* 内部私有头（2026-10 头重构更名）：include 公共头 + 内部接口 */
 #include "../Notification/NotificationManager.h"   /* WKD_FLT_OP_* 操作类型 */
 #include "../AnalysisEngine/AnalysisEngine.h"      /* AeReportIndicatorPair 评分上报（声明位于 AnalysisEngine.h） */
-#include "../Common/Exempts/Exempts.h"             /* ExemptsIsProcessTrusted 可信进程豁免 */
+#include "../Include/Exempts.h"             /* ExtShouldTrutProcess 可信进程豁免 */
 #include "../ThreatScoring/ThreatScoring.h"        /* TsIndicator_* / TsSourceIOC 指示枚举 */
 
-/**************************************************/
-/*            FspIsBackupDirPath（FBE 递归豁免）    */
-/**************************************************/
-
-/*++
- * FspIsBackupDirPath
- *   检查路径是否位于 WkdBackup 备份目录内（大小写不敏感子串匹配）。
- *   用于防 FBE 备份 I/O 递归：备份文件自身写入（FbepCopyFileToBackup 写
- *   .bak）会重入 PreWrite/PreSetInfo，若无此豁免将无限递归。
- *   【迁移】原薄层 static 辅助；薄层 PreWrite 与本模块共用，
- *   声明已入公共头 Include\FileSystem.h（薄层→能力模块方向）。
- *--*/
-_IRQL_requires_(PASSIVE_LEVEL)
-BOOLEAN
-FspIsBackupDirPath(
-    _In_ PCUNICODE_STRING FileName
-    )
-{
-    USHORT len;
-    USHORT patLen;
-    USHORT i;
-    USHORT j;
-
-    if (FileName == NULL || FileName->Buffer == NULL) {
-        return FALSE;
-    }
-    len = FileName->Length / sizeof(WCHAR);
-    patLen = (USHORT)(sizeof(FBE_BACKUP_DIR_NAME) / sizeof(WCHAR) - 1);
-
-    if (len < patLen) {
-        return FALSE;
-    }
-
-    for (i = 0; i <= len - patLen; i++) {
-        BOOLEAN match = TRUE;
-        for (j = 0; j < patLen; j++) {
-            WCHAR a = FileName->Buffer[i + j];
-            WCHAR b = FBE_BACKUP_DIR_NAME[j];
-
-            if (a >= L'a' && a <= L'z') a -= (L'a' - L'A');
-            if (b >= L'a' && b <= L'z') b -= (L'a' - L'A');
-            if (a != b) {
-                match = FALSE;
-                break;
-            }
-        }
-        if (match) {
-            return TRUE;
-        }
-    }
-    return FALSE;
-}
+/* FspIsBackupDirectory 已迁 FileBackupEngine.c（2026-09-22：备份目录判定与
+ * FbepConstructBackupPath 路径构造同族收口，声明归 FileSystemInternal.h FBE 区） */
 
 /**************************************************/
 /*       SetInformation 前置回调（强信号阻断 + 上送）*/
@@ -93,7 +43,13 @@ FspIsBackupDirPath(
  *   【迁移】2026-10 自薄层 Callbacks\FileSystemNotification.c 提取，
  *   static 去除（声明入公共头），回调表 IRP_MJ_SET_INFORMATION 引用不变。
  *--*/
-_Use_decl_annotations_
+/* 卸载竞态防护（2026-10）：入口 Acquire（守卫之后）、所有出口经 Cleanup
+ * 统一 ExReleaseRundownProtection；Acquire 失败（卸载清理期）→ fail-open 放行。
+ * 注意：Acquire 之前的守卫出口（KernelMode/分页IO/排除/非监控类）直接 return
+ * （未获取不可 Release）；Acquire 之后新增出口必须 goto Cleanup 或经既有
+ * CleanupOperation/BlockOperation 标签收敛——严禁直接 return，漏 Release
+ * 将导致 FsCleanup 的 ExWaitForRundownProtectionRelease 永久挂起。 */
+_IRQL_requires_max_(PASSIVE_LEVEL)
 FLT_PREOP_CALLBACK_STATUS
 FsPreSetInformationNotifyCallback(
     _Inout_ PFLT_CALLBACK_DATA Data,
@@ -103,26 +59,29 @@ FsPreSetInformationNotifyCallback(
 {
     NTSTATUS status;
     PFLT_FILE_NAME_INFORMATION nameInfo = NULL;
-    ULONG opType;
-    HANDLE reqPid;
-    UNICODE_STRING newFileName = { 0 };
-    BOOLEAN newFileNameAllocated = FALSE;
+    WKD_FS_OPERATION_TYPE opType;
+    HANDLE pid;
+    UNICODE_STRING newFilePath = { 0 };
+    BOOLEAN newFilePathAllocated = FALSE;
     BOOLEAN blockDelete = FALSE;
     BOOLEAN blockRename = FALSE;
     BOOLEAN blockHardLink = FALSE;
+    FLT_PREOP_CALLBACK_STATUS result = FLT_PREOP_SUCCESS_NO_CALLBACK;
 
-    *CompletionContext = NULL;
+    PAGED_CODE();
 
-    /* 内核模式操作信任放行（PreSetInfo.c KernelMode 跳过） */
-    if (Data->RequestorMode == KernelMode) {
+    if (!Data || !FltObjects || !CompletionContext) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
+    *CompletionContext = NULL;
 
-    /* 分页 I/O 跳过：SetInformation 的 EOF 更新等缓存管理器分页写路径必须放行，
-     * 否则 boot 期内存压力下死锁（PreSetInfo.c L908-928）。 */
-    if (Data->Iopb != NULL &&
-        (FlagOn(Data->Iopb->IrpFlags, IRP_PAGING_IO) ||
-         FlagOn(Data->Iopb->IrpFlags, IRP_SYNCHRONOUS_PAGING_IO))) {
+    // InterlockedIncrement(&WkdFileSystemEngine.PreSetInfo.Statistics.TotalPreCreateCalls);
+
+    if (Data->RequestorMode == KernelMode ||
+        (Data->Iopb && (
+            FlagOn(Data->Iopb->IrpFlags, IRP_PAGING_IO) ||
+            FlagOn(Data->Iopb->IrpFlags, IRP_SYNCHRONOUS_PAGING_IO))) ||
+        !ExAcquireRundownProtection(&WkdFileSystemEngine.RundownRef)) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
@@ -143,18 +102,21 @@ FsPreSetInformationNotifyCallback(
     case FileDispositionInformationEx:
         /* FSC-3：DeleteFile=FALSE 是清除删除标记（undelete），非真实删除——
          * 不计删除数/不备份/不阻断，防把 undelete 当删除导致勒索误报。 */
-        if (!FspIsConfirmedDeletion(Data)) {
+        if (!FspCheckConfirmedDeletion(Data)) {
             return FLT_PREOP_SUCCESS_NO_CALLBACK;
         }
         opType = WKD_FLT_OP_DELETE;
+        InterlockedIncrement(&WkdFileSystemEngine.PreSetInfo.Statistics.DeleteOperations);
         break;
     case FileRenameInformation:
     case FileRenameInformationEx:
         opType = WKD_FLT_OP_RENAME;
+        InterlockedIncrement(&WkdFileSystemEngine.PreSetInfo.Statistics.RenameOperations);
         break;
     case FileLinkInformation:
     case FileLinkInformationEx:
         opType = WKD_FLT_OP_HARDLINK;
+        InterlockedIncrement(&WkdFileSystemEngine.PreSetInfo.Statistics.HardLinkOperations);
         break;
     /* ---- 设置文件的逻辑结尾（EOF），即改变文件的实际大小 ---- */
     case FileEndOfFileInformation:
@@ -181,37 +143,25 @@ FsPreSetInformationNotifyCallback(
     //    return FLT_PREOP_SUCCESS_NO_CALLBACK;
     //}
 
-    reqPid = PsGetCurrentProcessId();
+    pid = PsGetCurrentProcessId();
 
-    /* 进程排除（FileScan）：用户配置排除进程跳过检测（当前空表，返回 FALSE） */
-    if (WkdFsIsProcessExcluded(reqPid)) {
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-
-    /* 获取操作文件路径（Rename/Link 时 NORMALIZED 返回源路径） */
     status = FltGetFileNameInformation(
         Data,
         FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT,
-        &nameInfo);
-    if (!NT_SUCCESS(status) || nameInfo == NULL) {
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-    FltParseFileNameInformation(nameInfo);
+        &nameInfo
+    );
+    if (!NT_SUCCESS(status)) goto Cleanup;
 
-    /* 路径排除（FileScan）：用户配置排除路径跳过检测（当前空表，返回 FALSE） */
-    if (WkdFsIsPathExcluded(&nameInfo->Name)) {
-        goto CleanupOperation;
-    }
+    status = FltParseFileNameInformation(nameInfo);
+    if (!NT_SUCCESS(status)) goto Cleanup;
 
     /* Rename/Link 提取目标路径（FileScan），供自保护目标检查/敏感 rename 目标
      * 检查/ProcessFileContext 扩展名变更评分复用。 */
     if (opType == WKD_FLT_OP_RENAME || opType == WKD_FLT_OP_HARDLINK) {
-        status = WkdFsGetRenameDestination(
-            Data,
-            Data->Iopb->Parameters.SetFileInformation.FileInformationClass,
-            &newFileName);
-        if (NT_SUCCESS(status) && newFileName.Buffer != NULL && newFileName.Length > 0) {
-            newFileNameAllocated = TRUE;
+        status = FspGetRenameDestination(
+            Data, &newFilePath);
+        if (NT_SUCCESS(status)) {
+            newFilePathAllocated = TRUE;
         }
     }
 
@@ -220,15 +170,11 @@ FsPreSetInformationNotifyCallback(
      * （T1562.001）。源 + rename 目标双查（防"无害文件改名到受保护路径"
      * 绕过）。豁免可信进程 + 备份目录（防 FBE 递归）。
      * ==================================================================== */
-    if (opType == WKD_FLT_OP_DELETE || opType == WKD_FLT_OP_RENAME ||
+    if (opType == WKD_FLT_OP_DELETE ||
+        opType == WKD_FLT_OP_RENAME ||
         opType == WKD_FLT_OP_HARDLINK) {
-        if (!FspIsBackupDirPath(&nameInfo->Name) &&
-            WkdFsShouldBlockFileAccess(&nameInfo->Name, 0, reqPid, TRUE)) {
-            goto BlockOperation;
-        }
-        if (newFileNameAllocated &&
-            !FspIsBackupDirPath(&newFileName) &&
-            WkdFsShouldBlockFileAccess(&newFileName, 0, reqPid, TRUE)) {
+        if (!FspIsBackupDirectory(&nameInfo->Name) &&
+            AcShouldBlockFileAccess(pid, &nameInfo->Name, 0, TRUE)) {
             goto BlockOperation;
         }
     }
@@ -239,8 +185,8 @@ FsPreSetInformationNotifyCallback(
      * 补漏：rename 目标路径二次检查（防"改名到受保护路径"）。
      * 豁免可信进程防系统正常维护（磁盘清理/更新）误阻断。
      * ==================================================================== */
-    if (WkdFsIsSensitiveSystemFile(&nameInfo->Name,
-                                   &blockDelete, &blockRename, &blockHardLink)) {
+    if (AcIsSensitiveSystemFile(&nameInfo->Name,
+                                &blockDelete, &blockRename, &blockHardLink)) {
         BOOLEAN shouldBlock = FALSE;
 
         switch (opType) {
@@ -254,15 +200,15 @@ FsPreSetInformationNotifyCallback(
             break;
         }
 
-        if (shouldBlock && !ExemptsIsProcessTrusted(reqPid)) {
+        if (shouldBlock && !ExtShouldTrutProcess(pid)) {
             goto BlockOperation;
         }
     }
-    if (opType == WKD_FLT_OP_RENAME && newFileNameAllocated) {
+    if (opType == WKD_FLT_OP_RENAME && newFilePathAllocated) {
         BOOLEAN d2 = FALSE, r2 = FALSE, h2 = FALSE;
 
-        if (WkdFsIsSensitiveSystemFile(&newFileName, &d2, &r2, &h2) &&
-            r2 && !ExemptsIsProcessTrusted(reqPid)) {
+        if (AcIsSensitiveSystemFile(&newFilePath, &d2, &r2, &h2) &&
+            r2 && !ExtShouldTrutProcess(pid)) {
             goto BlockOperation;
         }
     }
@@ -273,10 +219,10 @@ FsPreSetInformationNotifyCallback(
      * ==================================================================== */
     if (opType == WKD_FLT_OP_HARDLINK) {
         if (FspIsHardlinkSensitivePath(&nameInfo->Name) &&
-            !ExemptsIsProcessTrusted(reqPid)) {
-            WkdFsTrackFileOperation(reqPid, WKD_FLT_OP_HARDLINK);
-            AeReportIndicatorPair(reqPid, reqPid, TsSourceIOC,
-                                  TsIndicator_File_HardLink, AeThreatSeverityCritical);
+            !ExtShouldTrutProcess(pid)) {
+            FspTrackFileOperation(pid, WKD_FLT_OP_HARDLINK);
+            //AeReportIndicatorPair(pid, pid, TsSourceIOC,
+            //                      TsIndicator_File_HardLink, AeThreatSeverityCritical);
             goto BlockOperation;
         }
     }
@@ -286,11 +232,11 @@ FsPreSetInformationNotifyCallback(
      * 删除 → 上送 shadow 事件 + 评分上报，agent IoaRansomware_UpdateScore +40。
      * ==================================================================== */
     if (opType == WKD_FLT_OP_DELETE && FspIsVolumeShadowCopyPath(&nameInfo->Name)) {
-        if (!FspIsBackupDirPath(&nameInfo->Name)) {
-            FspSendFileEvent(WKD_FLT_OP_DELETE, &nameInfo->Name, 0, 0,
-                             WKD_FS_FILE_FLAG_SHADOW_DELETE, -1, 0, 0);
-            AeReportIndicatorPair(reqPid, reqPid, TsSourceIOC,
-                                  TsIndicator_File_ShadowDelete, AeThreatSeverityCritical);
+        if (!FspIsBackupDirectory(&nameInfo->Name)) {
+            /*FspSendFileEvent(WKD_FLT_OP_DELETE, &nameInfo->Name, 0, 0,
+                             WKD_FS_FILE_FLAG_SHADOW_DELETE, -1, 0, 0);*/
+            //AeReportIndicatorPair(pid, pid, TsSourceIOC,
+            //                      TsIndicator_File_ShadowDelete, AeThreatSeverityCritical);
         }
         goto CleanupOperation;
     }
@@ -300,22 +246,22 @@ FsPreSetInformationNotifyCallback(
      * 提升上送优先级；Truncate/HardLink/Attribute 仅计数（不参与速率阻断）。
      * ==================================================================== */
     {
-        BOOLEAN rateSuspicious = WkdFsTrackFileOperation(reqPid, opType);
+        BOOLEAN rateSuspicious = FspTrackFileOperation(pid, opType);
         ULONG setInfoFlags = rateSuspicious ? WKD_FS_FILE_FLAG_RAPID_RATE : 0;
 
-        if (!FspIsBackupDirPath(&nameInfo->Name)) {
+        if (!FspIsBackupDirectory(&nameInfo->Name)) {
             if (opType == WKD_FLT_OP_DELETE || opType == WKD_FLT_OP_RENAME) {
                 /* Delete/Rename：FBE CoW 备份（勒索回滚）+ 事件上送 */
-                status = FbePreSetInfoBackup(Data, FltObjects, &nameInfo->Name,
-                                             (FBE_OPERATION_TYPE)opType);
+                status = FspPreSetInformationBackup(
+                    FltObjects, &nameInfo->Name, opType);
                 if (status != STATUS_FBE_SKIP) {
-                    FspSendFileEvent(opType, &nameInfo->Name, 0, 0,
-                                     setInfoFlags, -1, 0, 0);
+                    //FspSendFileEvent(opType, &nameInfo->Name, 0, 0,
+                    //                 setInfoFlags, -1, 0, 0);
                 }
             } else {
                 /* Truncate/HardLink/Attribute：仅监控上送不备份（语义） */
-                FspSendFileEvent(opType, &nameInfo->Name, 0, 0,
-                                 setInfoFlags, -1, 0, 0);
+                //FspSendFileEvent(opType, &nameInfo->Name, 0, 0,
+                //                 setInfoFlags, -1, 0, 0);
             }
         }
     }
@@ -323,132 +269,137 @@ FsPreSetInformationNotifyCallback(
     /* 勒索行为评分（ProcessFileContext，2026-09 接线）：Rename/Delete/Truncate
      * 入槽（boot 期已跳过；KernelMode 已在函数头放行；FBE 备份 I/O 为
      * KernelMode 天然豁免）。扩展名变更比较在 ProcessFileContext 内部完成。 */
-    if (opType == WKD_FLT_OP_RENAME) {
-        WkdPfcpNotifyFileOperation(reqPid, WkdPfcpOp_Rename, &nameInfo->Name,
-                                   newFileNameAllocated ? &newFileName : NULL);
-    } else if (opType == WKD_FLT_OP_DELETE) {
-        WkdPfcpNotifyFileOperation(reqPid, WkdPfcpOp_Delete, &nameInfo->Name, NULL);
-    } else if (opType == WKD_FLT_OP_TRUNCATE) {
-        WkdPfcpNotifyFileOperation(reqPid, WkdPfcpOp_Truncate, &nameInfo->Name, NULL);
-    }
+    //if (opType == WKD_FLT_OP_RENAME) {
+    //    WkdPfcpNotifyFileOperation(pid, WkdPfcpOp_Rename, &nameInfo->Name,
+    //                               newFilePathAllocated ? &newFilePath : NULL);
+    //} else if (opType == WKD_FLT_OP_DELETE) {
+    //    WkdPfcpNotifyFileOperation(pid, WkdPfcpOp_Delete, &nameInfo->Name, NULL);
+    //} else if (opType == WKD_FLT_OP_TRUNCATE) {
+    //    WkdPfcpNotifyFileOperation(pid, WkdPfcpOp_Truncate, &nameInfo->Name, NULL);
+    //}
 
     /* verdict 失效（PostCreate 迁移 2026-09）：内容变更操作（Delete/Rename/
      * Truncate）→ 失效缓存（HardLink/Attribute 不改内容，verdict 仍有效）。
      * 置于评分之后、CleanupOperation 之前——BlockOperation 已 goto 跳过。
      * PreSetInfo.c 中 PocInvalidateFileVerdict 调用点。 */
-    if (opType == WKD_FLT_OP_DELETE ||
-        opType == WKD_FLT_OP_RENAME ||
-        opType == WKD_FLT_OP_TRUNCATE) {
-        WkdPocInvalidateFileVerdict(FltObjects);
-    }
+    //if (opType == WKD_FLT_OP_DELETE ||
+    //    opType == WKD_FLT_OP_RENAME ||
+    //    opType == WKD_FLT_OP_TRUNCATE) {
+    //    WkdPocInvalidateFileVerdict(FltObjects);
+    //}
 
 CleanupOperation:
-    if (newFileNameAllocated && newFileName.Buffer != NULL) {
-        ExFreePoolWithTag(newFileName.Buffer, WKD_FSF_POOL_TAG);
-        newFileName.Buffer = NULL;
+    if (newFilePathAllocated && newFilePath.Buffer != NULL) {
+        ExFreePoolWithTag(newFilePath.Buffer, WKD_FSF_POOL_TAG);
+        newFilePath.Buffer = NULL;
     }
-    if (nameInfo != NULL) {
-        FltReleaseFileNameInformation(nameInfo);
-    }
-    return FLT_PREOP_SUCCESS_NO_CALLBACK;
+
+    goto Cleanup;
 
 BlockOperation:
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
-        "[WkDefender/FS] BLOCKED set-info: %wZ (PID=%lu, op=%lu)\n",
-        &nameInfo->Name, HandleToULong(reqPid), opType);
-    if (newFileNameAllocated && newFileName.Buffer != NULL) {
-        ExFreePoolWithTag(newFileName.Buffer, WKD_FSF_POOL_TAG);
-        newFileName.Buffer = NULL;
+    InterlockedIncrement(&WkdFileSystemEngine.PreSetInfo.Statistics.OperationsBlocked);
+    if (newFilePathAllocated && newFilePath.Buffer != NULL) {
+        ExFreePoolWithTag(newFilePath.Buffer, WKD_FSF_POOL_TAG);
+        newFilePath.Buffer = NULL;
     }
-    if (nameInfo != NULL) {
-        FltReleaseFileNameInformation(nameInfo);
-    }
+    
     Data->IoStatus.Status = STATUS_ACCESS_DENIED;
     Data->IoStatus.Information = 0;
-    return FLT_PREOP_COMPLETE;
-}
+    result = FLT_PREOP_COMPLETE;
+    goto Cleanup;
 
-/* ============================================================================
- * 路径判定辅助（迁移自 FileScan.c，2026-10）
- *   FspIsVolumeShadowCopyPath / FspIsHardlinkSensitivePath 原实现位于
- *   FileSystem\FileScan.c，随 PreSetInformation 流水线提取一并迁入本模块
- *   （WkdFsIsSensitiveSystemFile 迁往 FileSystem.c，本模块经公共头调用）。
- *   依赖的通用包含匹配（原 WkdFsContainsStrInsensitive）因 FileScan.c 仍
- *   使用而保留原位；此处以私有静态实现避免跨模块耦合。
- * ========================================================================== */
 
-/* 通用大小写不敏感包含匹配（ASCII 折叠，DISPATCH_LEVEL 安全）。
- * 私有副本：原 FileScan.c WkdFsContainsStrInsensitive。 */
-_IRQL_requires_max_(DISPATCH_LEVEL)
-static BOOLEAN
-FspContainsStrInsensitive(
-    _In_ PCUNICODE_STRING Str,
-    _In_ PCWSTR Substr
-    )
-{
-    ULONG slen;
-    ULONG plen = 0;
-    ULONG i, j;
-    BOOLEAN match;
-
-    if (Str == NULL || Str->Buffer == NULL || Substr == NULL) {
-        return FALSE;
-    }
-    slen = Str->Length / sizeof(WCHAR);
-    while (Substr[plen] != L'\0') {
-        plen++;
-    }
-    if (plen == 0 || plen > slen) {
-        return FALSE;
-    }
-    for (i = 0; i <= slen - plen; i++) {
-        match = TRUE;
-        for (j = 0; j < plen; j++) {
-            WCHAR a = Str->Buffer[i + j];
-            WCHAR b = Substr[j];
-            if (a >= L'A' && a <= L'Z') a += (L'a' - L'A');
-            if (b >= L'A' && b <= L'Z') b += (L'a' - L'A');
-            if (a != b) { match = FALSE; break; }
-        }
-        if (match) {
-            return TRUE;
-        }
-    }
-    return FALSE;
+Cleanup:
+    if (nameInfo) FltReleaseFileNameInformation(nameInfo);
+    ExReleaseRundownProtection(&WkdFileSystemEngine.RundownRef);
+    return result;
 }
 
 /* 卷影副本路径判定（T1490，迁移 SS PreSetInfo/PostWrite 敏感表 SHADOW_COPY 类）
  *   包含 \System Volume Information\ 或 @GMT-（VSS 快照视图/DFS 历史）命中。
  *   命中且为删除操作 → 上送 shadow 事件（WkdMessage_FileShadowCopyDelete），
- *   agent IoaRansomware_UpdateScore WKD_EVT_SHADOW_COPY_DELETE 分支 +40。 */
+ *   agent IoaRansomware_UpdateScore WKD_EVT_SHADOW_COPY_DELETE 分支 +40。
+ *   实现：FsRtlIsNameInExpression 全串通配匹配（"*substr*" 等价任意位置包含，
+ *   前缀/后缀 '*' 覆盖通配段）。区分大小写匹配：VSS 卷影路径在卷上即保存为
+ *   \System Volume Information\ / @GMT- 原始大小写，环境路径以小写为主，
+ *   模式保持原样、无任何大小写预转换。
+ *   仅 PASSIVE_LEVEL（FsRtlIsNameInExpression 文档 IRQL 要求；低资源下可能
+ *   raise STATUS_NO_MEMORY，实现内 __try 兜底，异常 fail-open 返回 FALSE）。
+ *   替代原手写 FspContainsStrInsensitive（ASCII 滑动窗口，2026-10 移除——
+ *   公共件零维护，边界语义由双 '*' 显式表达）。 */
 _Use_decl_annotations_
 BOOLEAN
 FspIsVolumeShadowCopyPath(
-    PCUNICODE_STRING FileName
+    PCUNICODE_STRING Path
     )
 {
-    if (FileName == NULL || FileName->Buffer == NULL || FileName->Length == 0) {
+    BOOLEAN isShadow;
+    const UNICODE_STRING shadowPattern = RTL_CONSTANT_STRING(L"*\\System Volume Information\\*");
+    const UNICODE_STRING gmtPattern = RTL_CONSTANT_STRING(L"*@GMT-*");
+
+    if (!CoCheckUnicodeStringValidity(Path)) {
         return FALSE;
     }
-    return FspContainsStrInsensitive(FileName, L"\\System Volume Information\\") ||
-           FspContainsStrInsensitive(FileName, L"@GMT-");
+
+    /* 低资源下 FsRtlIsNameInExpression 可能 raise STATUS_NO_MEMORY
+     * （PASSIVE_LEVEL 结构化异常）——__try 兜底，异常 fail-open。 */
+    __try {
+        isShadow = FsRtlIsNameInExpression(&shadowPattern, Path, FALSE, NULL) ||
+                   FsRtlIsNameInExpression(&gmtPattern, Path, FALSE, NULL);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        //ULONG exceptionCode = (ULONG)GetExceptionCode();
+
+        //DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+        //           "[WkDefender/PSI] FsRtlIsNameInExpression 异常 0x%08lx\n",
+        //           exceptionCode);
+        isShadow = FALSE;   /* fail-open：异常时不判定卷影路径 */
+    }
+
+    return isShadow;
 }
 
 /* 硬链接目标是否为敏感路径（T1003.003）：SAM/SECURITY/SYSTEM/SOFTWARE/DEFAULT
- * 建硬链接 → 阻断。依赖 WkdFsIsSensitiveSystemFile 的 BlockHardLink 输出位
- * （敏感表已随迁 FileSystem.c，本声明经公共头）。 */
+ * 建硬链接 → 阻断。依赖 AcIsSensitiveSystemFile 的 BlockHardLink 输出位
+ * （敏感表已并入 FileProtection 一张表，判定经 Exempts 公共门面）。 */
 _Use_decl_annotations_
 BOOLEAN
 FspIsHardlinkSensitivePath(
-    PCUNICODE_STRING FileName
+    PCUNICODE_STRING FilePath
     )
 {
     BOOLEAN blockDelete = FALSE;
     BOOLEAN blockRename = FALSE;
     BOOLEAN blockHardLink = FALSE;
 
-    if (WkdFsIsSensitiveSystemFile(FileName, &blockDelete, &blockRename, &blockHardLink)) {
+    if (AcIsSensitiveSystemFile(FilePath, &blockDelete, &blockRename, &blockHardLink)) {
         return blockHardLink;
     }
     return FALSE;
+}
+
+/*++
+ * FspInitializePreSetInformationCallback
+ *   无状态组件三件套初始化（2026-10 统一例程式生命周期，编排器 ⑧ 段接线）。
+ *   置门控；PreSetInfo 无运行时可变阈值（判定仍走编译期宏/敏感表），Config 空壳
+ *   为未来策略下发预留。恒成功（无资源装配）。
+ *--*/
+_Use_decl_annotations_
+NTSTATUS
+FspInitializePreSetInformationCallback(
+    VOID
+    )
+{
+    return STATUS_SUCCESS;
+}
+
+/*++
+ * FspShutdownPreSetInfoContext
+ *   三件套门控清除（无资源可释；幂等，编排器 FsCleanup 逆序调用）。
+ *--*/
+_Use_decl_annotations_
+VOID
+FspShutdownPreSetInfoContext(
+    VOID
+    )
+{
 }

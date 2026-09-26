@@ -4,6 +4,7 @@
 #include "../Common/HashMap.h"
 #include "../Common/HashSet.h"
 #include "../Common/ExportParser.h"   /* PS_PROTECTION（PPL） */
+#include "../Include/Exempts.h"       /* WKD_EXTENSION_TYPE（文件行为分类基线，2026-10）；Exempts.h 仅前向声明本进程对象，无循环依赖 */
 #include "ProcessModuleTracker.h"
 
 //
@@ -300,6 +301,76 @@ typedef struct _WKD_KPROCESS {
 } WKD_KPROCESS, * PWKD_KPROCESS;
 
 //
+// 唯一文件追踪节点（WKD_FILE_CONTEXT.TrackedFileList 链表载荷）
+// 逐节点惰性分配（NON_PAGED，首个写事件起），随上下文销毁逐节点回收。
+// 2026-10 备份全局化收编：兼任"进程×文件"状态档案——StatusFlags 位图记录
+// 该进程视角下文件的粘滞状态（WkdTrackerBackedUp）；节点存在本身即
+// "该进程已追踪该文件"（隐式追踪位，无需显式位）。
+//
+typedef struct _WKD_FILE_TRACKER {
+    LIST_ENTRY Links;           // 链表节点
+    UINT64 FileId;              // 文件唯一标识（FILE_INTERNAL_INFORMATION IndexNumber）
+    ULONG VolumeSerialNumber;         // 卷序列号（FileId 的卷域限定）
+    ULONG StatusFlags;          /* 进程×文件状态位图（WKD_TRACKER_FLAG），2026-10+ */
+} WKD_FILE_TRACKER, *PWKD_FILE_TRACKER;
+
+//
+// 进程×文件状态位图（WKD_FILE_TRACKER.StatusFlags）
+// 粘滞语义：置位不清，随进程销毁（WkdDestroyFileContext 回收节点）自然清除。
+//
+typedef enum _WKD_TRACKER_FLAG {
+    WkdTrackerBackedUp = 0x0001,   /* 该进程曾为此文件建立 FBE 备份档案
+                                    * （全局快照成功后置位，BackupFile.c） */
+} WKD_TRACKER_FLAG;
+
+//
+// 文件行为上下文（纯惰性指针：无写事件 = 无分配 = 无锁需求）
+// 自 PostWrite 私有 WKD_PWC_PROCESS_ACTIVITY[64] 静态槽迁入（2026-10）：
+//   - 挂载点 WKD_PROCESS.FileContext，InterlockedCompareExchangePointer
+//     发布（NULL→指针单向，永不替换；对齐 MemoryRegionContext 方案 A 范式）；
+//   - 专用推锁 PushLock 保护全部排他域（时间窗/告警置位/链表）——锁下沉
+//     范式（对齐 2026-08-25 子上下文 Lock 下沉先例），取代原全局 ActivityLock；
+//   - 计数域全部 Interlocked 原子（CAS 累积 + 上限钳制）；
+//   - 挂载时经 CoClassifyExtension 建立进程文件分类基线（Exempts 注册表）；
+//   - 生命周期：随 PspDestroyProcess → WkdDestroyFileContext 统一回收，
+//     PID 复用天然免疫（对象随进程生死），无僵尸槽/stale 回收需求。
+//
+typedef struct _WKD_FILE_CONTEXT {
+    EX_PUSH_LOCK Lock;                  /* 专用推锁：本上下文全部可变域排他域 */
+
+    LONG UniqueFiles;                   /* 滚动窗口内唯一文件数 */
+    LONG TrackedFiles;
+    LONG WriteCount;           /* 1s 滚动窗口内写次数（PostWrite 独家计数；FileScanner 读判 RAPID_RATE） */
+    LONG HighEntropyWrites;    /* 滚动窗口内高熵写次数 */
+    /* --- FileScanner PreSetInfo/PreCreate 事件流计数（2026-09-22 自
+     *     g_FsFileActivity 静态槽/FsRateProfile 合并，原子域） --- */
+    volatile LONG RecentRenames;      /* 1s 窗口重命名计数（>50 → RAPID_RATE） */
+    volatile LONG RecentDeletes;      /* 1s 窗口删除计数（>100 → RAPID_RATE） */
+    volatile LONG RecentTruncates;    /* 1s 窗口截断/分配/有效长度计数（仅监控） */
+    volatile LONG RecentHardLinks;    /* 1s 窗口硬链接计数（仅监控） */
+    volatile LONG RecentAttributes;   /* 1s 窗口属性/时间戳/短名变更计数（仅监控） */
+    LONG SuspicionScore;       /* 衰减后分数（告警依据，CAS 累积） */
+    LONG RawScore;             /* 衰减前累积（上限 500） */
+
+    LARGE_INTEGER FirstWriteTime;
+    LARGE_INTEGER LastWriteTime;
+    LARGE_INTEGER WindowStart;          /* 1s 滚动窗口起点 */
+    LARGE_INTEGER LastScoreUpdate;      /* 分数衰减基准时刻 */
+    BOOLEAN IsFlagged;                  /* 已触发告警（单次语义，锁内置位） */
+    LIST_ENTRY TrackedFileList;         /* 唯一文件链表（WKD_FILE_TRACKER 载荷） */
+
+    /* --- 分类基线（挂载时一次写入，此后只读） --- */
+    WKD_EXTENSION_TYPE PrimaryFileClass;     /* 进程 ImagePath 扩展名主分类（Exempts 注册表查询） */
+
+    /* --- 2026-10 备份全局化：FBE 条目与进程脱钩 ---
+     * 原 FbeBackupList/FbeBackupCount/FbeTotalBytesBackedUp/FbeFilesBackedUp/
+     * FbeFilesRolledBack 五域已删：备份权威源 = WkdFileSystemEngine.FileBackup
+     * （全局 HashMap + LRU，定义 FileSystem\FileSystemInternal.h），条目生命周期
+     * 不再随进程销毁；进程维度备份记忆仅存于 WKD_FILE_TRACKER.StatusFlags
+     * （WkdTrackerBackedUp 档案位，BackupFile.c FspBackupFileAttachProcess 置位）。 */
+} WKD_FILE_CONTEXT, *PWKD_FILE_CONTEXT;
+
+//
 // 扩展进程结构体（类似 EPROCESS）
 // 包含完整的安全上下文、行为分析等扩展信息
 // 进程终止时可以释放这些扩展信息
@@ -321,10 +392,13 @@ typedef struct _WKD_PROCESS {
     WKD_HEAP_SPRAY_PROFILE HeapSprayProfile;     // 堆喷画像（HeapSpray 迁移 2026-08，内嵌值类型）
     PWKD_MEMORY_REGION_CONTEXT MemoryRegionContext;  // 内存区域追踪（2026-09-09 方案 A：指针载荷，主动构建+惰性挂载）
     WKD_RG_PROCESS_PROFILE RegistryProfile;      // 注册表行为画像（RegistryProtection 迁移 2026-09-09，内嵌值类型）
+    PWKD_FILE_CONTEXT FileContext;               // 文件行为上下文（纯惰性指针，2026-10 自 PostWrite ProcessActivity 迁入：
+                                                 // 首次文件事件 CAS 挂载，链表追踪唯一文件；随 PspDestroyProcess 统一回收。
+                                                 // 2026-09-22 勒索速率计数并入本上下文——FileScanner RAPID_RATE 窗口字段同住）
 
     // 排除/信任标记（排除子系统 Exempts 写入，自保护/镜像免检依据）
     struct {
-        ULONG Trusted : 1;      // 排除命中（CoEvaluateProcessExemption==Trusted）
+        ULONG Trusted : 1;      // 排除命中（CoExemptProcessEvaluation==Trusted）
         ULONG System : 1;       // 系统关键进程（保留）
         ULONG Reserved : 30;
     } SecurityFlags;
@@ -338,6 +412,7 @@ typedef struct _WKD_PROCESS {
      * 上下文挂载点自身以 InterlockedCompareExchangePointer 发布。 */
     LONG            RefCount;
 
+    EX_PUSH_LOCK    Lock;
     LIST_ENTRY      Links;
 } WKD_PROCESS, *PWKD_PROCESS;
 
@@ -452,6 +527,22 @@ PsLookupWkdProcessByProcessId(
         &g_WkdProcessMonitor.ProcessTable,
         &ProcessId, sizeof(HANDLE));
 }
+
+//
+// 文件行为上下文统一销毁（2026-10，随 PspDestroyProcess 调用）：
+// CAS 摘下 FileContext 指针 → 逐节点释放唯一文件链表 → 释放上下文载荷。
+// 惰性挂载（NULL 合法）+ 引用计数保障（调用方持 RefCount ≥1），
+// 与 WkdDestroyMemoryRegionContext 同构（指针载荷统一销毁范式）。
+//
+
+//
+// 文件行为上下文 Ensure：FsCreateWkdFileContextLazy 声明已随实现在
+// 公共头 Include\FileSystem.h 收口（2026-10），此处不再重复。
+//
+VOID
+WkdDestroyFileContext(
+    _In_ PWKD_PROCESS WkdProcess
+    );
 
 //
 // 按进程名查找 WKD_PROCESS（2026-09-09，RG 评分联动进程对 target 挂点）

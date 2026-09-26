@@ -18,6 +18,7 @@
 
 #include "AntiDebug.h"
 #include "SelfProtectionCompat.h"
+#include "../Common/Utils.h"   /* WkdAcquirePushLock* 推锁封装 */
 #include "../Common/PeriodicTimer.h"
 #include "../Common/ExportParser.h"
 #include <ntstrsafe.h>
@@ -371,8 +372,7 @@ AdbGetEvents(
     }
     *ReturnedCount = 0;
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&protection->EventLock);
+    WkdAcquirePushLockShared(&protection->EventLock);
 
     for (entry = protection->EventList.Flink;
          entry != &protection->EventList && copied < MaxEvents;
@@ -382,8 +382,7 @@ AdbGetEvents(
         copied++;
     }
 
-    ExReleasePushLockShared(&protection->EventLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&protection->EventLock);
 
     *ReturnedCount = copied;
     return STATUS_SUCCESS;
@@ -447,8 +446,7 @@ AdbClearEvents(
 
     InitializeListHead(&freeList);
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&protection->EventLock);
+    WkdAcquirePushLockExclusive(&protection->EventLock);
 
     while (!IsListEmpty(&protection->EventList)) {
         PLIST_ENTRY entry = RemoveHeadList(&protection->EventList);
@@ -456,8 +454,7 @@ AdbClearEvents(
     }
     InterlockedExchange(&protection->EventCount, 0);
 
-    ExReleasePushLockExclusive(&protection->EventLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&protection->EventLock);
 
     AdbpFreeEventList(&freeList);
     return STATUS_SUCCESS;
@@ -588,8 +585,7 @@ AdbpRecordEvent(
 
     InitializeListHead(&freeList);
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&protection->EventLock);
+    WkdAcquirePushLockExclusive(&protection->EventLock);
 
     InsertTailList(&protection->EventList, &evt->ListEntry);
     InterlockedIncrement(&protection->EventCount);
@@ -598,8 +594,7 @@ AdbpRecordEvent(
         AdbpEvictOldestEventsLocked(protection, ADB_MAX_EVENTS, &freeList);
     }
 
-    ExReleasePushLockExclusive(&protection->EventLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&protection->EventLock);
 
     AdbpFreeEventList(&freeList);
 

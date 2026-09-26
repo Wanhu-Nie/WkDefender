@@ -9,7 +9,7 @@
  *     FileSystem\ProcessFileContext  = 勒索行为评分（AeReportIndicatorPair 链）
  *     FileSystem\USBDeviceControl    = 只读卷写保护 + autorun 阻断（已接线）
  *     FileSystem\PreSetInformation   = SetInformation 前置回调流水线（2026-10
- *       自本薄层提取：FsPreSetInformationNotifyCallback + 备份豁免 FspIsBackupDirPath 迁入，
+ *       自本薄层提取：FsPreSetInformationNotifyCallback + 备份豁免 FspIsBackupDirectory 迁入，
  *       事件上送原语 FspSendFileEvent 去 static 保留于薄层并经公共头共用）
  *     FileSystem\PreCreate           = Create 前置回调流水线（2026-10 提取，与
  *       PreSetInformation 同批：CbpPreCreateNotifyCallback 迁入并补齐 SS 语义
@@ -40,8 +40,20 @@
  *        FileSystem\PreWrite.c（FsPreWriteNotifyCallback），私有辅助
  *        WkdFspQueryFileId 随迁改名 FspQueryFileId；薄层操作表 IRP_MJ_WRITE
  *        引用改为公共头十三分区声明。事件上送原语 FspSendFileEvent 仍留薄层。
+ *     ⑨ 2026-10 PreAcquireSection 迁移：CbpPreAcquireSectionNotifyCallback
+ *        判定主体与私有辅助（WkdFspGetVolumeNetworkRemovable/
+ *        FspSectionMapIndicator/FspSendSectionMapEvent，均 static）迁入
+ *        FileSystem\PreAcquireSection.c（FsPreAcquireSectionNotifyCallback，
+ *        与检测引擎 FspAuditMemeoryMapping 同文件）。薄层操作表
+ *        IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION 引用改为公共头
+ *        九分区声明。
+ *     ⑩ 2026-10 PreCleanup 迁移：FspPreCleanup 判定主体迁入
+ *        FileSystem\ProcessFileContext.c（FsPreCleanupNotifyCallback，对齐
+ *        ⑦⑧⑨ 回调更名惯例）；薄层操作表 IRP_MJ_CLEANUP 引用改为公共头
+ *        十一分区声明。YARA 端口原语 FsSendYaraScanRequest 留薄层。
  * ========================================================================== */
 
+#include <ntifs.h>
 #include <ntddk.h>
 #include <fltkernel.h>
 
@@ -50,14 +62,16 @@
 #include "../Notification/NotificationManager.h"
 #include "../AnalysisEngine/AnalysisEngine.h" /* AepIsCriticalProcess / AeReportIndicatorPair（2026-10 补） */
 #include "../Common/Utils.h"                 /* 通用工具（Utils.h 位于 Common\ 根，2026-10 修正路径） */
-#include "../Common/Exempts/Exempts.h"
+#include "../Include/FileUtils.h"            /* CoNormalizeDosPath（2026-09-23 迁移至 FileUtils.c） */
+#include "../Include/Exempts.h"
 #include "../ThreatScoring/ThreatScoring.h"
 
 /**************************************************/
 /*                   全局状态                      */
 /**************************************************/
 
-/* minifilter 句柄（FBE FltCreateFileEx 依赖，WkdFsGetFilterHandle 返回） */
+/* minifilter 句柄（FBE FltCreateFile / PostCreate FltAllocateContext 直接依赖，
+ * extern 声明见 Include\FileSystem.h） */
 PFLT_FILTER WkdFileSystemFilter = NULL;
 
 /* YARA FLT 通信端口（服务端/客户端）与连接 PID 防递归 */
@@ -69,155 +83,6 @@ static FAST_MUTEX g_FsPortLock;
 /* 命名管道阻断门控：默认关闭（仅上报+评分），避免系统管道表误伤 RPC 子系统 */
 static BOOLEAN g_NpmBlockingEnabled = FALSE;
 
-/* PsGetProcessImageFileName 可能未在所有 WDK 配置声明，导出自 ntoskrnl */
-extern PUCHAR PsGetProcessImageFileName(_In_ PEPROCESS Process);
-
-/**************************************************/
-/*              可扫描扩展名集合（YARA 范围）        */
-/**************************************************/
-
-/* 对齐 phantom_sensor / 原 Filter.c g_FsScannableExtensions（含文档/图片/压缩/执行）
- * 注：这是 agent 侧 YARA 扫描的"驱动白名单"，不是威胁判定依据。 */
-typedef struct _FSF_EXTENSION_ENTRY {
-    PCWSTR Extension;
-} FSF_EXTENSION_ENTRY, *PFSF_EXTENSION_ENTRY;
-
-static const FSF_EXTENSION_ENTRY g_FsScannableExtensions[] = {
-    { L"doc"   }, { L"docx"  }, { L"xls"  }, { L"xlsx" },
-    { L"ppt"   }, { L"pptx"  }, { L"pdf"  }, { L"rtf"  },
-    { L"txt"   }, { L"csv"   }, { L"log"  }, { L"zip"  },
-    { L"rar"   }, { L"7z"    }, { L"tar"  }, { L"gz"   },
-    { L"exe"   }, { L"dll"   }, { L"sys"  }, { L"bin"  },
-    { L"msi"   }, { L"bat"   }, { L"cmd"  }, { L"ps1"  },
-    { L"vbs"   }, { L"js"    }, { L"jse"  }, { L"wsf"  },
-    { L"hta"   }, { L"scr"   }, { L"com"  }, { L"pif"  },
-    { L"cpl"   }, { L"ocx"   }, { L"drv"  }, { L"efi"  },
-    { L"apk"   }, { L"jar"   }, { L"py"   }, { L"pl"   },
-    { L"sh"    }, { L"php"   }, { L"asp"  }, { L"aspx" },
-    { L"dat"   }, { L"db"    }, { L"mdb"  }, { L"sql"  },
-    { L"xml"   }, { L"html"  }, { L"htm"  }, { L"mht"  },
-    { L"eml"   }, { L"msg"   }, { L"png"  }, { L"jpg"  },
-    { L"jpeg"  }, { L"gif"   }, { L"bmp"  }, { L"ico"  },
-    { NULL }
-};
-
-/* code-bearing 子集（PcClassifyFile Executable/Script/Document/Archive
- * 分类，G2 扫描范围收敛 2026-09）：41 项 =
- *   执行 14（exe dll sys bin msi scr com pif cpl ocx drv efi apk jar）
- *  + 脚本 14（bat cmd ps1 vbs js jse wsf hta py pl sh php asp aspx）
- *  + 文档 8（doc docx xls xlsx ppt pptx pdf rtf）
- *  + 压缩 5（zip rar 7z tar gz）
- * 说明：txt/csv/log/图片/数据库/网页/邮件等惰性数据类不在集合内——这些是
- * Explorer 枚举/缩略图高频纯读对象，阻塞扫描会序列化系统 I/O（SS 观察到的
- * 系统级停顿根因），由写与执行时扫描覆盖。 */
-static const FSF_EXTENSION_ENTRY g_FsCodeBearingExtensions[] = {
-    /* 执行 */
-    { L"exe"   }, { L"dll"   }, { L"sys"  }, { L"bin"  }, { L"msi"  },
-    { L"scr"   }, { L"com"   }, { L"pif"  }, { L"cpl"  }, { L"ocx"  },
-    { L"drv"   }, { L"efi"   }, { L"apk"  }, { L"jar"  },
-    /* 脚本 */
-    { L"bat"   }, { L"cmd"   }, { L"ps1"  }, { L"vbs"  }, { L"js"   },
-    { L"jse"   }, { L"wsf"   }, { L"hta"  }, { L"py"   }, { L"pl"   },
-    { L"sh"    }, { L"php"   }, { L"asp"  }, { L"aspx" },
-    /* 文档 */
-    { L"doc"   }, { L"docx"  }, { L"xls"  }, { L"xlsx" },
-    { L"ppt"   }, { L"pptx"  }, { L"pdf"  }, { L"rtf"  },
-    /* 压缩 */
-    { L"zip"   }, { L"rar"   }, { L"7z"   }, { L"tar"  }, { L"gz"   },
-    { NULL }
-};
-
-/*++
- * FsIsScannableExtension
- *   扩展名命中可扫描集合（ASCII 大小写不敏感折叠比较，DISPATCH_LEVEL 安全）。
- *   仅做成员判定，不做威胁判定——fail-open 语义由调用方保证。
- *--*/
-_IRQL_requires_max_(DISPATCH_LEVEL)
-BOOLEAN
-FsIsScannableExtension(
-    _In_ PCUNICODE_STRING Extension
-    )
-{
-    ULONG i;
-    ULONG j;
-    USHORT extensionLength;
-
-    if (Extension == NULL || Extension->Buffer == NULL || Extension->Length == 0) {
-        return FALSE;
-    }
-    extensionLength = Extension->Length / sizeof(WCHAR);
-
-    for (i = 0; g_FsScannableExtensions[i].Extension != NULL; i++) {
-        PCWSTR candidate = g_FsScannableExtensions[i].Extension;
-        ULONG candidateLength = (ULONG)wcslen(candidate);
-
-        if (candidateLength != extensionLength) {
-            continue;
-        }
-        for (j = 0; j < candidateLength; j++) {
-            WCHAR a = (WCHAR)Extension->Buffer[j];
-            WCHAR b = candidate[j];
-
-            if (a >= L'a' && a <= L'z') a -= (L'a' - L'A');
-            if (b >= L'a' && b <= L'z') b -= (L'a' - L'A');
-            if (a != b) {
-                break;
-            }
-        }
-        if (j == candidateLength) {
-            return TRUE;
-        }
-    }
-    return FALSE;
-}
-
-/*++ 
- * FsIsCodeBearingExtension
- *   code-bearing 集合成员判定（PcClassifyFile 的 Executable/Script/
- *   Document/Archive 四类）。G2 扫描范围收敛（2026-09）：纯读访问且非
- *   code-bearing 时 FsPreCreateNotifyCallback（FileSystem\PreCreate.c）跳过
- *   同步扫描，防高频枚举阻塞系统 I/O。
- *   实现与 FsIsScannableExtension 对称（ASCII 折叠比较，DISPATCH_LEVEL 安全）。
- *--*/
-_IRQL_requires_max_(DISPATCH_LEVEL)
-BOOLEAN
-FsIsCodeBearingExtension(
-    _In_ PCUNICODE_STRING Extension
-    )
-{
-    ULONG i;
-    ULONG j;
-    USHORT extensionLength;
-
-    if (Extension == NULL || Extension->Buffer == NULL || Extension->Length == 0) {
-        return FALSE;
-    }
-    extensionLength = Extension->Length / sizeof(WCHAR);
-
-    for (i = 0; g_FsCodeBearingExtensions[i].Extension != NULL; i++) {
-        PCWSTR candidate = g_FsCodeBearingExtensions[i].Extension;
-        ULONG candidateLength = (ULONG)wcslen(candidate);
-
-        if (candidateLength != extensionLength) {
-            continue;
-        }
-        for (j = 0; j < candidateLength; j++) {
-            WCHAR a = (WCHAR)Extension->Buffer[j];
-            WCHAR b = candidate[j];
-
-            if (a >= L'a' && a <= L'z') a -= (L'a' - L'A');
-            if (b >= L'a' && b <= L'z') b -= (L'a' - L'A');
-            if (a != b) {
-                break;
-            }
-        }
-        if (j == candidateLength) {
-            return TRUE;
-        }
-    }
-    return FALSE;
-}
-
 /**************************************************/
 /*              boot 窗口（防早期 I/O 洪泛）        */
 /**************************************************/
@@ -227,21 +92,21 @@ FsIsCodeBearingExtension(
 static volatile LONG g_FsBootPhaseActive = TRUE;
 
 /* 一次性锁死的 boot 期判断（ShadowFsIsBootPhase）。
- * 导出：PostCreateContext 模块（FsPostCreateNotifyCallback boot 防御）依赖。 */
+ * 导出：PostCreate 模块（FsPostCreateNotifyCallback boot 防御）依赖。 */
 _IRQL_requires_max_(DISPATCH_LEVEL)
 BOOLEAN
 WkdFspIsBootPhase(
     VOID
     )
 {
-    LARGE_INTEGER now;
+    ULONGLONG now;
     LONGLONG elapsedMs;
 
     if (ReadNoFence(&g_FsBootPhaseActive) == FALSE) {
         return FALSE;
     }
-    now = KeQueryUnbiasedInterruptTime();
-    elapsedMs = now.QuadPart / 10000;                      /* 100ns → ms */
+    now = KeQueryUnbiasedInterruptTime();              /* 2026-09-23 修复：该 API 返回 ULONGLONG 而非 LARGE_INTEGER（原 L181 变量类型错致 C2440） */
+    elapsedMs = (LONGLONG)(now / 10000);               /* 100ns → ms */
     if (elapsedMs >= WKD_FSF_BOOT_PHASE_MS) {
         InterlockedExchange(&g_FsBootPhaseActive, FALSE); /* 过期一次性锁死 */
         return FALSE;
@@ -373,7 +238,7 @@ FsSendYaraScanRequest(
 
     /* 路径标准化：NT 设备路径 → DOS 路径（CoNormalizeDosPath 不发 IRP，无递归
      * 风险）。标准化失败则 fallback 到原始 NT 路径。 */
-    CoNormalizeDosPath(FilePath, &normPath);
+    CoNormalizeDosPath(&normPath, FilePath);
 
     /* 构造变长请求：WKD_YARA_SCAN_REQUEST + 路径 */
     copyLen = (normPath->Length > MAX_PATH * sizeof(WCHAR)) ?
@@ -525,117 +390,16 @@ FspSendFileEvent(
 }
 
 /**************************************************/
-/*        PreCleanup 回调（简化 YARA 重扫，新增）   */
+/*        PreCleanup 回调（简化 YARA 重扫）         */
+/* 2026-10 迁移：判定主体迁入 FileSystem\ProcessFileContext.c      */
+/*   （FsPreCleanupNotifyCallback，公共头十一分区），薄层操作表     */
+/*   IRP_MJ_CLEANUP 经公共头声明直接引用；FsSendYaraScanRequest    */
+/*   端口原语仍留本薄层（YARA 端口属薄层导出面）。                 */
 /**************************************************/
-
-/*++
- * FspPreCleanup
- *   Cleanup 重扫（用户决策②，2026-09）：文件生命周期终点前的最后一次 YARA
- *   重扫窗口——恶意内容可能在打开期间写入、PreCreate 扫描时未检出（如先以
- *   无扩展名句柄打开再改名）。
- *
- *   wkd 简化版（决策②）：不挂 stream context / 不跟踪 Dirty 位，直接对可扫描
- *   扩展名同步 YARA 重扫（成本由 FsIsScannableExtension 前置过滤 + scanner
- *   自身豁免控制）；命中 Deny → STATUS_ACCESS_DENIED（最后一次句柄引用处
- *   完成 I/O 前阻断）。
- *   语义对齐 PhantomSensor ShadowStrikePreCleanup（FilterRegistration.c L588+）。
- *--*/
-_IRQL_requires_(PASSIVE_LEVEL)
-static
-FLT_PREOP_CALLBACK_STATUS
-FspPreCleanup(
-    _Inout_ PFLT_CALLBACK_DATA Data,
-    _In_ PCFLT_RELATED_OBJECTS FltObjects,
-    _Flt_CompletionContext_Outptr_ PVOID* CompletionContext
-    )
-{
-    NTSTATUS status;
-    PFLT_FILE_NAME_INFORMATION nameInfo = NULL;
-    UNICODE_STRING extension;
-    WKD_YARA_SCAN_VERDICT verdict;
-
-    *CompletionContext = NULL;
-
-    /* 内核模式 / 系统进程 / 可信进程放行（对齐 PreCreate 快速跳过） */
-    if (Data->RequestorMode == KernelMode) {
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-    if (PsGetCurrentProcessId() == (HANDLE)4 ||
-        ExemptsIsProcessTrusted(PsGetCurrentProcessId())) {
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-
-    /* boot 期跳过（防早期句柄洪泛重扫） */
-    if (WkdFspIsBootPhase()) {
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-
-    status = FltGetFileNameInformation(
-        Data, FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT, &nameInfo);
-    if (!NT_SUCCESS(status) || nameInfo == NULL) {
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-    FltParseFileNameInformation(nameInfo);
-
-    RtlInitUnicodeString(&extension, nameInfo->Extension.Buffer);
-    extension.Length = nameInfo->Extension.Length;
-    if (!FsIsScannableExtension(&extension)) {
-        FltReleaseFileNameInformation(nameInfo);
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-
-    /* verdict 缓存有效（Scanned && !Dirty）→ 免 cleanup 重扫（PostCreate 迁移
-     * 2026-09：Windows 处理 PreCreate 直接重扫，但非全部 create 均经 FltMgr
-     * 且部分创建已被 PreCreate 扫过，此处命中率不低）。 */
-    if (WkdPocHasFreshVerdict(FltObjects)) {
-        FltReleaseFileNameInformation(nameInfo);
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-
-    verdict = FsSendYaraScanRequest(
-        &nameInfo->Name,
-        HandleToULong(PsGetCurrentProcessId()));
-
-    if (verdict.Verdict == WkdYaraVerdict_Deny) {
-        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
-            "[WkDefender/FS] BLOCKED cleanup rescan: %wZ (PID=%lu)\n",
-            &nameInfo->Name, HandleToULong(PsGetCurrentProcessId()));
-        FltReleaseFileNameInformation(nameInfo);
-        Data->IoStatus.Status = STATUS_ACCESS_DENIED;
-        Data->IoStatus.Information = 0;
-        return FLT_PREOP_COMPLETE;
-    }
-
-    FltReleaseFileNameInformation(nameInfo);
-    return FLT_PREOP_SUCCESS_NO_CALLBACK;
-}
 
 /**************************************************/
 /*        命名管道创建回调（NamedPipeMonitor）      */
 /**************************************************/
-
-/* 创建者镜像名捕获（PsGetProcessImageFileName 15 字符，NpmGetCreatorImageName） */
-_IRQL_requires_max_(DISPATCH_LEVEL)
-static VOID
-WkdFspGetCreatorImageName(
-    _In_ PEPROCESS Process,
-    _Out_writes_(16) PCHAR ImageNameOut
-    )
-{
-    PUCHAR imageName;
-
-    if (Process == NULL) {
-        ImageNameOut[0] = '\0';
-        return;
-    }
-    imageName = PsGetProcessImageFileName(Process);
-    if (imageName != NULL) {
-        RtlCopyMemory(ImageNameOut, imageName, 15);
-        ImageNameOut[15] = '\0';
-    } else {
-        ImageNameOut[0] = '\0';
-    }
-}
 
 /* 管道分类 → TsIndicator（severity 经 AeReportIndicatorPair 内部查 G_IocSeverityMap） */
 static TS_INDICATOR_TYPE
@@ -738,8 +502,8 @@ CbpPreCreateNotifyCallbackPipe(
 
     pid = PsGetCurrentProcessId();
 
-    /* 排除豁免：可信进程跳过分析（ExemptsIsProcessTrusted） */
-    if (ExemptsIsProcessTrusted(pid)) {
+    /* 排除豁免：可信进程跳过分析（ExtShouldTrutProcess） */
+    if (ExtShouldTrutProcess(pid)) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
@@ -770,7 +534,7 @@ CbpPreCreateNotifyCallbackPipe(
     }
 
     /* 创建者镜像名 */
-    WkdFspGetCreatorImageName(PsGetCurrentProcess(), creatorImage);
+    // WkdFspGetCreatorImageName(PsGetCurrentProcess(), creatorImage);
 
     /* 分类引擎（内部：系统管道验证[限速豁免] → 限速 → C2/熵分类 → 统计） */
     cls = WkdNpmPreCreateNamedPipe(pipeName, nameBytes, creatorImage, &threatScore);
@@ -816,301 +580,6 @@ CbpPreCreateNotifyCallbackPipe(
 }
 
 /**************************************************/
-/*    代码执行映射检测回调（PreAcquireSection）     */
-/**************************************************/
-
-/* 卷类型判定（网络/可移除）：补齐 SS 注入检测 NETWORK/REMOVABLE 标志的生产者 */
-_IRQL_requires_(PASSIVE_LEVEL)
-static VOID
-WkdFspGetVolumeNetworkRemovable(
-    _In_ PFLT_VOLUME Volume,
-    _Out_ PBOOLEAN IsNetwork,
-    _Out_ PBOOLEAN IsRemovable
-    )
-{
-    FLT_VOLUME_PROPERTIES volumeProps;
-    ULONG bytesReturned;
-    NTSTATUS status;
-
-    *IsNetwork = FALSE;
-    *IsRemovable = FALSE;
-
-    if (Volume == NULL) {
-        return;
-    }
-    status = FltGetVolumeProperties(Volume, &volumeProps,
-        sizeof(volumeProps), &bytesReturned);
-    if (NT_SUCCESS(status)) {
-        if (volumeProps.DeviceCharacteristics & FILE_REMOTE_DEVICE) {
-            *IsNetwork = TRUE;
-        }
-        if (volumeProps.DeviceCharacteristics & FILE_REMOVABLE_MEDIA) {
-            *IsRemovable = TRUE;
-        }
-    }
-}
-
-/* 映射标志 → 指示器（按行为严重度优先级取最严重一个） */
-static TS_INDICATOR_TYPE
-FspSectionMapIndicator(
-    _In_ ULONG MappingFlags
-    )
-{
-    if (MappingFlags & PAS_MAP_FLAG_HOLLOWING_SUSPECT) {
-        return TsIndicator_Ioa_SectionMapHollowing;
-    }
-    if (MappingFlags & PAS_MAP_FLAG_REFLECTIVE_SUSPECT) {
-        return TsIndicator_Ioa_SectionMapReflective;
-    }
-    if (MappingFlags & PAS_MAP_FLAG_WRITABLE) {
-        return TsIndicator_Ioa_SectionMapExecutable;
-    }
-    if (MappingFlags & PAS_MAP_FLAG_SUSPICIOUS_PATH) {
-        return TsIndicator_Ioa_SectionMapExecutable;
-    }
-    return TsIndicator_Unknow;
-}
-
-/* 区段映射事件上送（0x1308，仿 FspSendNamedPipeEvent 变长范式）。
- * 文件轨 Origin=0；syscall 轨复用本 body（Origin=1/2），FilePath 可空。 */
-_IRQL_requires_(PASSIVE_LEVEL)
-static VOID
-FspSendSectionMapEvent(
-    _In_ HANDLE ProcessId,
-    _In_ PCUNICODE_STRING FilePath,
-    _In_ ULONG PageProtection,
-    _In_ ULONG MappingFlags,
-    _In_ ULONG SuspicionScore,
-    _In_ ULONG Origin,
-    _In_ BOOLEAN WasBlocked
-    )
-{
-    NTSTATUS status;
-    PWKD_MESSAGE msg;
-    PWKD_MESSAGE_BODY_SECTION_MAP body;
-    ULONG bodySize;
-    USHORT copyLen;
-
-    copyLen = (FilePath->Length > MAX_PATH * sizeof(WCHAR)) ?
-              (MAX_PATH * sizeof(WCHAR)) : FilePath->Length;
-
-    bodySize = sizeof(WKD_MESSAGE_BODY_SECTION_MAP) + copyLen;
-    msg = NtfCreateMessage(WkdMessage_SectionMap, WkdMessage_SourceFile,
-                           WkdMessage_PriorityHigh, bodySize);
-    if (msg == NULL) {
-        return;
-    }
-
-    body = (PWKD_MESSAGE_BODY_SECTION_MAP)msg->Body;
-    body->ProcessId = ProcessId;
-    body->ThreadId = PsGetCurrentThreadId();
-    body->PageProtection = PageProtection;
-    body->SectionType = (PageProtection & SEC_IMAGE) ? 1 : 0;
-    body->MappingFlags = MappingFlags;
-    body->SuspicionScore = SuspicionScore;
-    body->Origin = Origin;
-    body->Flags = WasBlocked ? 1 : 0;
-    body->SectionHandle = 0;
-    body->BaseAddress = 0;
-    body->RegionSize = 0;
-    KeQuerySystemTime(&body->Timestamp);
-    body->FilePath.Buffer = (PWSTR)(body + 1);
-    body->FilePath.Length = copyLen;
-    body->FilePath.MaximumLength = copyLen;
-    RtlCopyMemory(body->FilePath.Buffer, FilePath->Buffer, copyLen);
-
-    status = NtfSendMessageAsync(msg);
-    if (!NT_SUCCESS(status)) {
-        NmFreeMessage(msg);
-    }
-}
-
-_Use_decl_annotations_
-static
-FLT_PREOP_CALLBACK_STATUS
-CbpPreAcquireSectionNotifyCallback(
-    _Inout_ PFLT_CALLBACK_DATA Data,
-    _In_ PCFLT_RELATED_OBJECTS FltObjects,
-    _Flt_CompletionContext_Outptr_ PVOID* CompletionContext
-    )
-{
-    NTSTATUS status;
-    PFLT_FILE_NAME_INFORMATION nameInfo = NULL;
-    ULONG pageProtection;
-    ULONG pathFlags = 0;
-    ULONG pathScore = 0;
-    BOOLEAN isNetwork = FALSE;
-    BOOLEAN isRemovable = FALSE;
-    ULONG preMappedFlags = 0;
-    WKD_PAS_INPUT input;
-    ULONG score = 0;
-    ULONG mapFlags = 0;
-    HANDLE pid;
-    TS_INDICATOR_TYPE indicator;
-
-    UNREFERENCED_PARAMETER(FltObjects);
-    *CompletionContext = NULL;
-
-    /* boot 期跳过（ShadowFsIsBootPhase） */
-    //if (WkdFspIsBootPhase()) {
-    //    return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    //}
-
-    /* 初始化守卫（惰性初始化在编排器 FsInitialize 完成；未初始化/关闭中安全跳过） */
-    if (!WkdPasIsActive()) {
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-
-    /* FSC-2：SyncType 必须是 SyncTypeCreateSection，PageProtection 才有效 */
-    if (Data == NULL || Data->Iopb == NULL) {
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-    if (Data->Iopb->Parameters.AcquireForSectionSynchronization.SyncType !=
-        SyncTypeCreateSection) {
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-
-    pageProtection = Data->Iopb->Parameters.AcquireForSectionSynchronization.PageProtection;
-
-    /* 快速路径：非执行映射放行（PAS_EXECUTE_PROTECTION_MASK） */
-    if (!(pageProtection & PAS_EXECUTE_PROTECTION_MASK)) {
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-
-    /* 信任内核/系统/受保护进程 */
-    if (Data->RequestorMode == KernelMode) {
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-    pid = PsGetCurrentProcessId();
-    if (pid == (HANDLE)(ULONG_PTR)4 || ExemptsIsProcessTrusted(pid)) {
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-
-    /* 路径查询：必须 CACHE_ONLY 防死锁（L1650-1654） */
-    status = FltGetFileNameInformation(
-        Data, FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_CACHE_ONLY, &nameInfo);
-    if (!NT_SUCCESS(status)) return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    
-    status = FltParseFileNameInformation(nameInfo);
-    if (!NT_SUCCESS(status)) return FLT_PREOP_SUCCESS_NO_CALLBACK;
-
-    /* 自保护：阻止 EDR 自身文件被执行映射（强信号，不受 EnableBlocking 门控） */
-    if (WkdFsShouldBlockFileAccess(&nameInfo->Name, SECTION_MAP_EXECUTE, pid, FALSE)) {
-        WkdPasNoteSelfProtectBlock();
-        FltReleaseFileNameInformation(nameInfo);
-        Data->IoStatus.Status = STATUS_ACCESS_DENIED;
-        Data->IoStatus.Information = 0;
-        return FLT_PREOP_COMPLETE;
-    }
-
-    /* 路径排除（FileScan，ShadowStrikeIsPathExcluded） */
-    if (WkdFsIsPathExcluded(&nameInfo->Name)) {
-        FltReleaseFileNameInformation(nameInfo);
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-
-    /* ============================================================ */
-    /* verdict 缓存强信号阻断（2026-09 激活）：PostCreate 迁移补齐     */
-    /* 生产者（STREAM_CONTEXT 挂载 YARA verdict：Scanned/ScanResult）， */
-    /* 此处消费CacheLookup 路径（L1527-1542）——恶意 verdict   */
-    /* 立即阻断（Score=100 语义），不受 EnableBlocking Audit 门控     */
-    /* （与自保护同类强信号）。Dirty/未扫 → verdict 失效不阻断。       */
-    /* ============================================================ */
-    if (FltObjects != NULL && FltObjects->Instance != NULL &&
-        FltObjects->FileObject != NULL) {
-        PWKD_POC_STREAM_CONTEXT streamCtx = NULL;
-
-        status = FltGetStreamContext(
-            FltObjects->Instance,
-            FltObjects->FileObject,
-            (PFLT_CONTEXT*)&streamCtx);
-
-        if (NT_SUCCESS(status)) {
-            if (FsCheckStreamContextValidity(streamCtx) &&
-                !WkdPocNeedsRescan(streamCtx)) {
-
-                WkdPasNoteCacheHit();
-
-                if (!streamCtx->ScanResult) {
-                    /* 恶意 verdict → 强信号阻断（CACHE HIT - BLOCK） */
-                    WkdPasNoteCacheBlock();
-                    FltReleaseContext((PFLT_CONTEXT)streamCtx);
-                    FltReleaseFileNameInformation(nameInfo);
-                    Data->IoStatus.Status = STATUS_ACCESS_DENIED;
-                    Data->IoStatus.Information = 0;
-                    return FLT_PREOP_COMPLETE;
-                }
-            } else {
-                WkdPasNoteCacheMiss();
-            }
-
-            FltReleaseContext((PFLT_CONTEXT)streamCtx);
-        } else {
-            WkdPasNoteCacheMiss();
-        }
-    }
-
-    /* B2 路径分析（FileScan，复用 PreCreate 路径威胁评分，供映射评分融合） */
-    pathScore = FspAnalyzeFilePath(&nameInfo->Name, &nameInfo->Extension, &pathFlags);
-
-    /* 卷类型判定（网络/可移除 → 注入检测生产者） */
-    if (FltObjects != NULL && FltObjects->Volume != NULL) {
-        WkdFspGetVolumeNetworkRemovable(FltObjects->Volume, &isNetwork, &isRemovable);
-    }
-
-    /* 把 B2 路径标志 + 卷类型预映射为 PAS_MAP_FLAG_*（两宏集合跨文件） */
-    if (pathFlags & WKD_FS_PATH_ADS) {
-        preMappedFlags |= PAS_MAP_FLAG_ADS;
-    }
-    if (pathFlags & WKD_FS_PATH_TEMP) {
-        preMappedFlags |= PAS_MAP_FLAG_TEMP_LOCATION;
-    }
-    if (pathFlags & ~(WKD_FS_PATH_ADS | WKD_FS_PATH_TEMP)) {
-        preMappedFlags |= PAS_MAP_FLAG_SUSPICIOUS_PATH;
-    }
-    if (isNetwork) {
-        preMappedFlags |= PAS_MAP_FLAG_NETWORK;
-    }
-    if (isRemovable) {
-        preMappedFlags |= PAS_MAP_FLAG_REMOVABLE;
-    }
-
-    /* 检测引擎（分类/行为检测/评分融合） */
-    RtlZeroMemory(&input, sizeof(input));
-    input.ProcessId = pid;
-    input.PageProtection = pageProtection;
-    input.FileName = &nameInfo->Name;
-    input.PathScore = pathScore;
-    input.PreMappedFlags = preMappedFlags;
-    status = FsAuditMemeoryMapping(&input, &score, &mapFlags);
-
-    /* 事件上送（score≥Medium 或阻断命中） */
-    if (NT_SUCCESS(status) && WkdPasShouldReport(score)) {
-        FspSendSectionMapEvent(pid, &nameInfo->Name, pageProtection, mapFlags,
-                               score, 0, FALSE);
-    }
-
-    /* 评分上报（severity=0 → AeReportIndicatorPair 内部查 G_IocSeverityMap） */
-    indicator = FspSectionMapIndicator(mapFlags);
-    if (indicator != TsIndicator_Unknow) {
-        AeReportIndicatorPair(pid, pid, TsSourceBehavioral, indicator, 0);
-    }
-
-    /* Audit 门控阻断（默认 EnableBlocking=FALSE 仅上报+评分） */
-    if (WkdPasShouldBlock(score)) {
-        WkdPasNoteBlocked();
-        FltReleaseFileNameInformation(nameInfo);
-        Data->IoStatus.Status = STATUS_ACCESS_DENIED;
-        Data->IoStatus.Information = 0;
-        return FLT_PREOP_COMPLETE;
-    }
-
-    WkdPasNoteAllowed();
-    FltReleaseFileNameInformation(nameInfo);
-    return FLT_PREOP_SUCCESS_NO_CALLBACK;
-}
-
-/**************************************************/
 /*           UDC 实例回调（卷挂载/解除追踪）        */
 /**************************************************/
 
@@ -1136,8 +605,8 @@ FspInstanceSetup(
     if (!allowed) {
         if (FltObjects != NULL && FltObjects->Volume != NULL) {
             DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
-                "[WkDefender/FS] Rejected instance attach (USB policy) on %wZ\n",
-                &FltObjects->Volume->VolumeName);
+                "[WkDefender/FS] Rejected instance attach (USB policy) on Volume=%p\n",
+                FltObjects->Volume);   /* 2026-09-23 修复：FLT_VOLUME 为不透明结构（无 VolumeName 字段，原 C2037），改打指针 */
         }
         return STATUS_FLT_DO_NOT_ATTACH;
     }
@@ -1173,11 +642,11 @@ FsFilterUnload(
 
 static FLT_OPERATION_REGISTRATION WkdFltOperations[] = {
     { IRP_MJ_CREATE,            0, FsPreCreateNotifyCallback, FsPostCreateNotifyCallback, NULL },
-    { IRP_MJ_CLEANUP,           0, FspPreCleanup,         NULL,                NULL },
-    { IRP_MJ_WRITE,             0, FsPreWriteNotifyCallback, FsPostWriteNotifyCallabck, NULL },
+    { IRP_MJ_WRITE,             0, FsPreWriteNotifyCallback, FsPostWriteNotifyCallback, NULL },
     { IRP_MJ_SET_INFORMATION,   0, FsPreSetInformationNotifyCallback,  NULL,                NULL },
-    { IRP_MJ_CREATE_NAMED_PIPE, 0, CbpPreCreateNotifyCallbackPipe,      NULL,                NULL },
-    { IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION, 0, CbpPreAcquireSectionNotifyCallback, NULL, NULL },
+    { IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION, 0, FsPreAcquireSectionNotifyCallback, NULL, NULL },
+    // { IRP_MJ_CREATE_NAMED_PIPE, 0, CbpPreCreateNotifyCallbackPipe,      NULL,                NULL },
+    // { IRP_MJ_CLEANUP,           0, FsPreCleanupNotifyCallback, NULL,       NULL },
     { IRP_MJ_OPERATION_END }
 };
 
@@ -1187,7 +656,7 @@ static FLT_CONTEXT_REGISTRATION g_FsContextRegistration[] = {
      *   STREAMHANDLE_CONTEXT —— 每次打开元数据（WkdPocpCreateHandleContext 挂载）
      * 结构体全内嵌无外部资源 → ContextCleanupCallback 置 NULL（对比 SS 需 cleanup
      * 释放动态 name buffer；wkd 内嵌化布局免释放）。固定大小注册。 */
-    { FLT_STREAM_CONTEXT,       0, NULL, sizeof(WKD_POC_STREAM_CONTEXT),      WKD_POC_STREAM_CONTEXT_TAG },
+    { FLT_STREAM_CONTEXT,       0, NULL, sizeof(WKD_STREAM_CONTEXT),      WKD_STREAM_CONTEXT_TAG },
     { FLT_STREAMHANDLE_CONTEXT, 0, NULL, sizeof(WKD_POC_HANDLE_CONTEXT),      WKD_POC_HANDLE_CONTEXT_TAG },
     { FLT_CONTEXT_END }
 };
@@ -1207,11 +676,11 @@ static FLT_REGISTRATION WkdFltRegistration = {
 };
 
 /**************************************************/
-/*                FsRegisterFilter / FsUnregisterFilter                     */
+/*                CbRegisterFileSystemFilter / FsUnregisterFilter                     */
 /**************************************************/
 
 /*++
- * FsRegisterFilter
+ * CbRegisterFileSystemFilter
  *   纯注册职责（2026-09-13 重构）：注册 minifilter + 创建 YARA 专用 FLT
  *   通信端口（与 ALPC 主通道隔离，X1 模型）+ StartFiltering。
  *
@@ -1222,59 +691,57 @@ static FLT_REGISTRATION WkdFltRegistration = {
  *--*/
 _Use_decl_annotations_
 NTSTATUS
-FsRegisterFilter(
-    _In_ PDRIVER_OBJECT DriverObject
+CbRegisterFileSystemFilter(
+    _In_ const PDRIVER_OBJECT DriverObject
     )
 {
     NTSTATUS status;
 
-    UNREFERENCED_PARAMETER(DriverObject);
-
     ExInitializeFastMutex(&g_FsPortLock);
 
-    /* 1. 注册 minifilter */
+    /* ---- Step 1: 注册 minifilter ---- */
     status = FltRegisterFilter(DriverObject, &WkdFltRegistration, &WkdFileSystemFilter);
     if (!NT_SUCCESS(status)) goto Cleanup;
 
-    /* 2. 创建 YARA 专用 FLT 通信端口（与 ALPC 主通道隔离，X1 模型） */
+    /* ---- Step 2: 创建 YARA 专用 FLT 通信端口 ---- */
     /* 安全描述符：构造 NULL DACL（DaclPresent=TRUE, Dacl=NULL）= 允许所有用户连接。
      * 开发阶段用此简化调试；切勿传 NULL sd（那等于 SYSTEM-only）。
      * TODO：生产环境应创建自定义 DACL 仅允许 SYSTEM + Administrators 连接。 */
-    {
-        SECURITY_DESCRIPTOR secDesc;
-        UNICODE_STRING portName;
-        OBJECT_ATTRIBUTES objAttr;
+    //{
+    //    SECURITY_DESCRIPTOR secDesc;
+    //    UNICODE_STRING portName;
+    //    OBJECT_ATTRIBUTES objAttr;
 
-        status = RtlCreateSecurityDescriptor(&secDesc, SECURITY_DESCRIPTOR_REVISION);
-        if (!NT_SUCCESS(status)) goto Cleanup;
+    //    status = RtlCreateSecurityDescriptor(&secDesc, SECURITY_DESCRIPTOR_REVISION);
+    //    if (!NT_SUCCESS(status)) goto Cleanup;
 
-        status = RtlSetDaclSecurityDescriptor(&secDesc, TRUE, NULL, FALSE);
-        if (!NT_SUCCESS(status)) goto Cleanup;
+    //    status = RtlSetDaclSecurityDescriptor(&secDesc, TRUE, NULL, FALSE);
+    //    if (!NT_SUCCESS(status)) goto Cleanup;
 
-        RtlInitUnicodeString(&portName, WKD_YARA_PORT_NAME);
-        InitializeObjectAttributes(&objAttr, &portName,
-            OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, &secDesc);
+    //    RtlInitUnicodeString(&portName, WKD_YARA_PORT_NAME);
+    //    InitializeObjectAttributes(&objAttr, &portName,
+    //        OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, &secDesc);
 
-        status = FltCreateCommunicationPort(
-            WkdFileSystemFilter,
-            &WkdFltServerPort,
-            &objAttr,
-            NULL,       /* ServerPortCookie */
-            CbpFileSystemConnectNotifyCallback,
-            CbpFileSystemDisconnectNotifyCallback,
-            CbpFileSystemMessageNotifyCallback,
-            WKD_YARA_PORT_MAX_CONNECT);
-        if (!NT_SUCCESS(status)) goto Cleanup;
-    }
+    //    status = FltCreateCommunicationPort(
+    //        WkdFileSystemFilter,
+    //        &WkdFltServerPort,
+    //        &objAttr,
+    //        NULL,       /* ServerPortCookie */
+    //        CbpFileSystemConnectNotifyCallback,
+    //        CbpFileSystemDisconnectNotifyCallback,
+    //        CbpFileSystemMessageNotifyCallback,
+    //        WKD_YARA_PORT_MAX_CONNECT);
+    //    if (!NT_SUCCESS(status)) goto Cleanup;
+    //}
 
-    /* 3. 启动过滤（开始回调生效） */
+    /* ---- Step : 启动过滤（开始回调生效）---- */
     status = FltStartFiltering(WkdFileSystemFilter);
     if (!NT_SUCCESS(status)) goto StartFilteringFailed;
 
     return STATUS_SUCCESS;
 
 StartFilteringFailed:
-    if (WkdFltServerPort) FltCloseCommunicationPort(WkdFltServerPort);
+    // if (WkdFltServerPort) FltCloseCommunicationPort(WkdFltServerPort);
 
 Cleanup:
     if (WkdFileSystemFilter) FltUnregisterFilter(WkdFileSystemFilter);
@@ -1306,17 +773,4 @@ FsUnregisterFilter(
     }
     g_FsClientPort = NULL;
     InterlockedExchange(&g_FsConnectedPid, 0);
-}
-
-/*++
- * WkdFsGetFilterHandle
- *   返回 minifilter 句柄（FileBackupEngine FltCreateFileEx 依赖）。
- *--*/
-_Use_decl_annotations_
-PFLT_FILTER
-WkdFsGetFilterHandle(
-    VOID
-    )
-{
-    return WkdFileSystemFilter;
 }

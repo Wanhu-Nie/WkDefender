@@ -11,7 +11,7 @@
 /*    - amsi.dll 区域保护变更检测 (变可写)             */
 /*  架构:                                             */
 /*    - 自注册 PsSetLoadImageNotifyRoutine 追踪        */
-/*      amsi.dll 加载 (不依赖 CbInitializeImageNotify) */
+/*      amsi.dll 加载 (不依赖 CbInitializeImageNotification) */
 /*    - 自建 30s 周期 worker 线程主动扫描              */
 /*      (覆盖脚本宿主自进程内 patch, syscall 监控会    */
 /*      跳过 Source==Target)                          */

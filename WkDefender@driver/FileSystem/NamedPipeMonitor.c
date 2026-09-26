@@ -7,7 +7,8 @@
 /*  死代码：管道跟踪表 + LRU + 连接检测（见分区注释） */
 /**************************************************/
 
-#include "FileSystem.h"   /* 内部私有头（2026-09-13 重构）：include 公共头 + 内部结构 */
+#include "FileSystemInternal.h"   /* 内部私有头（2026-10 头重构更名）：include 公共头 + 内部接口 */
+#include "../Common/Utils.h"   /* WkdAcquirePushLock* 推锁封装 */
 #include <ntstrsafe.h>
 
 /**************************************************/
@@ -184,106 +185,6 @@ WkdNpmCheckRateLimit(
     return (InterlockedIncrement(&g_NpmRateWindowCount) <= WKD_NPM_RATE_LIMIT_MAX_CREATES);
 }
 
-/**************************************************/
-/*                熵计算（整数查表）               */
-/**************************************************/
-
-/* 定点 log2 表：log2_table[n] = round(log2(n)*1024)，n=1..256 */
-static const USHORT g_WkdNpmLog2Table[257] = {
-       0,    0, 1024, 1623, 2048, 2378, 2647, 2874,
-    3072, 3247, 3402, 3542, 3671, 3789, 3898, 4001,
-    4096, 4186, 4271, 4351, 4427, 4499, 4568, 4634,
-    4697, 4757, 4815, 4871, 4925, 4977, 5027, 5075,
-    5120, 5165, 5208, 5249, 5290, 5329, 5367, 5404,
-    5440, 5475, 5509, 5542, 5574, 5606, 5637, 5667,
-    5696, 5725, 5753, 5781, 5808, 5834, 5860, 5886,
-    5910, 5935, 5959, 5982, 6006, 6028, 6051, 6073,
-    6094, 6116, 6136, 6157, 6177, 6197, 6217, 6236,
-    6255, 6274, 6293, 6311, 6329, 6347, 6365, 6382,
-    6400, 6417, 6434, 6450, 6467, 6483, 6499, 6515,
-    6531, 6546, 6562, 6577, 6592, 6607, 6621, 6636,
-    6650, 6665, 6679, 6693, 6706, 6720, 6734, 6747,
-    6760, 6773, 6786, 6799, 6812, 6824, 6837, 6849,
-    6861, 6873, 6885, 6897, 6909, 6921, 6932, 6944,
-    6955, 6966, 6977, 6989, 6999, 7010, 7021, 7032,
-    7042, 7053, 7063, 7073, 7084, 7094, 7104, 7114,
-    7124, 7134, 7143, 7153, 7163, 7172, 7182, 7191,
-    7201, 7210, 7219, 7228, 7237, 7247, 7256, 7264,
-    7273, 7282, 7291, 7300, 7308, 7317, 7325, 7334,
-    7342, 7350, 7359, 7367, 7375, 7383, 7391, 7399,
-    7407, 7415, 7423, 7431, 7438, 7446, 7454, 7461,
-    7469, 7476, 7484, 7491, 7499, 7506, 7513, 7521,
-    7528, 7535, 7542, 7549, 7556, 7563, 7570, 7577,
-    7584, 7591, 7597, 7604, 7611, 7618, 7624, 7631,
-    7637, 7644, 7650, 7657, 7663, 7669, 7676, 7682,
-    7688, 7694, 7700, 7707, 7713, 7719, 7725, 7731,
-    7737, 7743, 7749, 7754, 7760, 7766, 7772, 7778,
-    7783, 7789, 7795, 7800, 7806, 7812, 7817, 7823,
-    7828, 7834, 7839, 7844, 7850, 7855, 7861, 7866,
-    7871, 7877, 7882, 7887, 7892, 7897, 7903, 7908,
-    7913, 7918, 7923, 7928, 7933, 7938, 7943, 7948,
-    7953
-};
-
-/* 定点 log2：>256 通过右移缩小后查表插值（NpmLog2Fixed） */
-_IRQL_requires_max_(DISPATCH_LEVEL)
-static USHORT
-WkdNpmLog2Fixed(
-    _In_ ULONG Value
-    )
-{
-    ULONG shift = 0;
-
-    if (Value <= 256) {
-        return g_WkdNpmLog2Table[Value];
-    }
-    while (Value > 256) {
-        Value >>= 1;
-        shift++;
-    }
-    return g_WkdNpmLog2Table[Value] + (USHORT)(shift * 1024);
-}
-
-/*
- * Shannon 熵（定点 ×1024，仅统计 ASCII 0-127，NpmCalculateEntropy）：
- *   H*1024 = log2(N)*1024 - (1/N) * Σ freq[i]*log2(freq[i])*1024
- */
-_IRQL_requires_(PASSIVE_LEVEL)
-static ULONG
-WkdNpmCalculateEntropy(
-    _In_ PCWSTR String,
-    _In_ USHORT LengthChars
-    )
-{
-    ULONG freq[128];
-    ULONG entropy1024 = 0;
-    ULONG logLen;
-    USHORT i;
-
-    if (String == NULL || LengthChars < 2) {
-        return 0;
-    }
-
-    RtlZeroMemory(freq, sizeof(freq));
-    for (i = 0; i < LengthChars; i++) {
-        WCHAR c = String[i];
-        if (c < 128) {
-            freq[(ULONG)c]++;
-        }
-    }
-
-    logLen = WkdNpmLog2Fixed(LengthChars);
-    for (i = 0; i < 128; i++) {
-        if (freq[i] > 0 && freq[i] <= 256) {
-            entropy1024 += freq[i] * g_WkdNpmLog2Table[freq[i]];
-        } else if (freq[i] > 256) {
-            entropy1024 += freq[i] * WkdNpmLog2Fixed(freq[i]);
-        }
-    }
-
-    entropy1024 = logLen - (entropy1024 / LengthChars);
-    return entropy1024;
-}
 
 /**************************************************/
 /*                管道分类 / 验证                  */
@@ -371,7 +272,21 @@ WkdNpmClassifyPipe(
         }
     }
 
-    entropy1024 = WkdNpmCalculateEntropy(PipeName, nameChars);
+    /* 统一熵核心（2026-09 收敛 WkdNpmCalculateEntropy）：自统计频次
+     *（ASCII 0-127，原 Npm 语义）→ CoCalculateEntropyFromFrequency（×1000、
+     * 4096 定点）→ WkdEntropyX1000ToX1024 保持阈值/评分公式不动 */
+    {
+        ULONG freq[256] = { 0 };
+        USHORT k;
+
+        for (k = 0; k < nameChars; k++) {
+            if (PipeName[k] < 128) {
+                freq[PipeName[k]]++;
+            }
+        }
+        entropy1024 = WkdEntropyX1000ToX1024(
+            CoCalculateEntropyFromFrequency(freq, nameChars));
+    }
     if (entropy1024 > WKD_NPM_ENTROPY_THRESHOLD_FIXED && nameChars >= 8) {
         *ThreatScore = 55 + (entropy1024 - WKD_NPM_ENTROPY_THRESHOLD_FIXED) / 100;
         if (*ThreatScore > 85) {
@@ -758,8 +673,7 @@ WkdNpmTrackPipe(
 
     bucket = WkdNpmHashPipeName(PipeName, NameLengthBytes);
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&g_NpmHashTable[bucket].Lock);
+    WkdAcquirePushLockExclusive(&g_NpmHashTable[bucket].Lock);
 
     for (listEntry = g_NpmHashTable[bucket].List.Flink;
          listEntry != &g_NpmHashTable[bucket].List;
@@ -779,15 +693,13 @@ WkdNpmTrackPipe(
     }
 
     if (duplicate) {
-        ExReleasePushLockExclusive(&g_NpmHashTable[bucket].Lock);
-        KeLeaveCriticalRegion();
+        WkdReleasePushLockExclusive(&g_NpmHashTable[bucket].Lock);
         return STATUS_SUCCESS;
     }
 
     entry = WkdNpmAllocateEntry();
     if (entry == NULL) {
-        ExReleasePushLockExclusive(&g_NpmHashTable[bucket].Lock);
-        KeLeaveCriticalRegion();
+        WkdReleasePushLockExclusive(&g_NpmHashTable[bucket].Lock);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -813,14 +725,11 @@ WkdNpmTrackPipe(
     InterlockedIncrement(&g_NpmHashTable[bucket].Count);
     InterlockedIncrement(&g_NpmTotalEntries);
 
-    ExReleasePushLockExclusive(&g_NpmHashTable[bucket].Lock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&g_NpmHashTable[bucket].Lock);
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&g_NpmLruLock);
+    WkdAcquirePushLockExclusive(&g_NpmLruLock);
     InsertTailList(&g_NpmLruList, &entry->LruEntry);
-    ExReleasePushLockExclusive(&g_NpmLruLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&g_NpmLruLock);
 
     return STATUS_SUCCESS;
 }
@@ -839,27 +748,23 @@ WkdNpmEvictLruEntries(
         Count = 64;
     }
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&g_NpmLruLock);
+    WkdAcquirePushLockExclusive(&g_NpmLruLock);
     while (!IsListEmpty(&g_NpmLruList) && collected < Count) {
         PLIST_ENTRY lruEntry = RemoveHeadList(&g_NpmLruList);
         victims[collected] = CONTAINING_RECORD(lruEntry, WKD_NPM_PIPE_ENTRY, LruEntry);
         collected++;
     }
-    ExReleasePushLockExclusive(&g_NpmLruLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&g_NpmLruLock);
 
     for (ULONG i = 0; i < collected; i++) {
         PWKD_NPM_PIPE_ENTRY pipeEntry = victims[i];
         ULONG bucket = WkdNpmHashPipeName(pipeEntry->PipeName, pipeEntry->PipeNameLength);
 
-        KeEnterCriticalRegion();
-        ExAcquirePushLockExclusive(&g_NpmHashTable[bucket].Lock);
+        WkdAcquirePushLockExclusive(&g_NpmHashTable[bucket].Lock);
         RemoveEntryList(&pipeEntry->ListEntry);
         InterlockedDecrement(&g_NpmHashTable[bucket].Count);
         InterlockedDecrement(&g_NpmTotalEntries);
-        ExReleasePushLockExclusive(&g_NpmHashTable[bucket].Lock);
-        KeLeaveCriticalRegion();
+        WkdReleasePushLockExclusive(&g_NpmHashTable[bucket].Lock);
 
         ExFreePoolWithTag(pipeEntry, WKD_NPM_POOL_TAG);
     }

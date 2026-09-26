@@ -24,14 +24,14 @@
 #define WKD_PE_FLAG_NONE            0x00000000
 #define WKD_PE_FLAG_DIRECTORIES     0x00000002  // 触发 OnDirectory
 #define WKD_PE_FLAG_SECTION_CONTENT 0x00000004  // 触发 OnSectionContent
-// WKD_PE_FLAG_ENTROPY(0x1) 已移除 —— 熵计算归 agent（2026-08-09 镜像职责收敛），
-// 保留 WkdPeEntropyWkd 通用熵工具（独立调用方使用）。
+// WKD_PE_FLAG_ENTROPY(0x1) 已移除 —— 熵计算归 agent（2026-08-09 镜像职责收敛）；
+// 2026-09 熵双变体（WkdPeEntropyWkd/Shannon）删除、统一收敛至 Common\Utils.c
+// CoCalculateEntropy，PeCallbacks 经 CoEntropyX1000ToX100 适配。
 
 //
 // 上限常量
 //
 #define WKD_PE_MAX_SECTIONS_DEFAULT 96          // 节数上限（对齐各解析点）
-#define WKD_PE_MAX_ENTROPY_SCAN     256         // 每节熵采样上限（对齐 ImgpParsePeFacts）
 #define WKD_PE_MAX_HEADER_OFFSET    4096        // e_lfanew 硬顶（WKD_IMG_PE_HEADER_MAX）
 #define WKD_PE_MAX_REMAP_SIZE       (16 * 1024 * 1024)  // file→image 重排 SizeOfImage 上限（对齐 NI_MAX_NTDLL_SIZE）
 
@@ -216,27 +216,9 @@ WkdPeRemapFileToImage(
     );
 
 //
-// 熵双变体（核心内置）：
-//   - WkdPeEntropyWkd      — wkd 简化熵（uniqueFactor+distFactor，0-1000），
-//                            与现 ImgpParsePeFacts 内联实现逐字节一致，入 Facts/线格式。
-//   - WkdPeEntropyShannon  — PS 语义 Shannon 近似（prob*10000/Size + 右移 logApprox，
-//                            clamp 800），供 PS 回调。
-// 调用方须保证 Data 可读（SEH 外调用时自担）。
-//
-_IRQL_requires_max_(DISPATCH_LEVEL)
-ULONG
-WkdPeEntropyWkd(
-    _In_reads_bytes_(Size) PUCHAR Data,
-    _In_ ULONG Size
-    );
-
-_IRQL_requires_max_(DISPATCH_LEVEL)
-ULONG
-WkdPeEntropyShannon(
-    _In_reads_bytes_(Size) PUCHAR Data,
-    _In_ ULONG Size
-    );
-
+// 熵计算已收敛至 Common\Utils.c（CoCalculateEntropy 统一核心，×1000 尺度）。
+// 镜像熵（ImageEntropy/SectionEntropy）由 PeCallbacks 经
+// CoEntropyX1000ToX100（×100 语义）适配。2026-09。
 //
 // 粗分类（FileUtils 能力）：非 PE 返回 STATUS_SUCCESS 且 IsPe=FALSE（不报错语义）。
 //

@@ -153,7 +153,7 @@ typedef struct _KLDR_DATA_TABLE_ENTRY {
     PVOID LoadedImports;
 } KLDR_DATA_TABLE_ENTRY, * PKLDR_DATA_TABLE_ENTRY;
 
-const ULONG g_WkdLolbinCount = RTL_NUMBER_OF(g_WkdLolbinList);
+const ULONG g_WkdLolbinCount = ARRAYSIZE(g_WkdLolbinList);
 
 //
 // PowerShell检测模式
@@ -172,7 +172,7 @@ const WCHAR* g_WkdPowershellPatterns[] = {
     L"bypass"
 };
 
-const ULONG g_WkdPowershellPatternCount = RTL_NUMBER_OF(g_WkdPowershellPatterns);
+const ULONG g_WkdPowershellPatternCount = ARRAYSIZE(g_WkdPowershellPatterns);
 
 //
 // 下载器检测模式
@@ -190,7 +190,7 @@ const WCHAR* g_WkdDownloaderPatterns[] = {
     L"Start-BitsTransfer"
 };
 
-const ULONG g_WkdDownloaderPatternCount = RTL_NUMBER_OF(g_WkdDownloaderPatterns);
+const ULONG g_WkdDownloaderPatternCount = ARRAYSIZE(g_WkdDownloaderPatterns);
 
 //
 // 反射加载检测模式
@@ -202,7 +202,7 @@ const WCHAR* g_WkdReflectivePatterns[] = {
     L"FromBase64String"
 };
 
-const ULONG g_WkdReflectivePatternCount = RTL_NUMBER_OF(g_WkdReflectivePatterns);
+const ULONG g_WkdReflectivePatternCount = ARRAYSIZE(g_WkdReflectivePatterns);
 
 //
 // 敏感特权列表
@@ -214,7 +214,7 @@ const WCHAR* g_WkdSensitivePrivileges[] = {
     L"SeAssignPrimaryTokenPrivilege"
 };
 
-const ULONG g_WkdSensitivePrivilegeCount = RTL_NUMBER_OF(g_WkdSensitivePrivileges);
+const ULONG g_WkdSensitivePrivilegeCount = ARRAYSIZE(g_WkdSensitivePrivileges);
 
 //
 // 字符串包含检测
@@ -392,202 +392,6 @@ CoFreeUnicodeStringElement(
     return TRUE; /* 继续遍历 */
 }
 
-//
-// 卷设备到 DOS 路径映射缓存
-//
-// 优化：卷设备数量极为有限（通常 ≤ 26 个），通过 ZwOpenSymbolicLinkObject +
-//       ZwQuerySymbolicLinkObject 遍历 A-Z 符号链接查询设备映射，首次命中后
-//       缓存结果，后续同名路径归一化直接命中缓存，无需重复查询。
-//
-#define VOLUME_DOS_CACHE_MAX_ENTRIES 26
-
-typedef struct _VOLUME_DOS_CACHE_ENTRY {
-    UNICODE_STRING NtDeviceName;   // \Device\HarddiskVolume1
-    UNICODE_STRING DosDeviceName;  // \??\C:
-} VOLUME_DOS_CACHE_ENTRY;
-
-static VOLUME_DOS_CACHE_ENTRY g_VolumeDosCache[VOLUME_DOS_CACHE_MAX_ENTRIES];
-static FAST_MUTEX g_VolumeDosCacheLock;
-static BOOLEAN g_VolumeDosCacheInitialized = FALSE;
-
-//
-// 初始化卷设备缓存锁（懒初始化）
-//
-static 
-FORCEINLINE 
-VOID
-UtVolumeDosCacheInit(
-    VOID
-    )
-{
-    if (!g_VolumeDosCacheInitialized) {
-        ExInitializeFastMutex(&g_VolumeDosCacheLock);
-        g_VolumeDosCacheInitialized = TRUE;
-    }
-}
-
-//
-// 在缓存中查找 NT 设备名对应的 DOS 路径
-//
-static 
-BOOLEAN
-UtpVolumeDeviceDosNameCacheLookup(
-    _In_ PUNICODE_STRING NtDeviceName,
-    _Outptr_ PUNICODE_STRING *DosDeviceName
-    )
-{
-    if (!NtDeviceName || !DosDeviceName) {
-        return FALSE;
-    }
-
-    UtVolumeDosCacheInit();
-    ExAcquireFastMutex(&g_VolumeDosCacheLock);
-
-    for (int i = 0; i < VOLUME_DOS_CACHE_MAX_ENTRIES; i++) {
-        if (g_VolumeDosCache[i].NtDeviceName.Buffer != NULL &&
-            RtlCompareUnicodeString(NtDeviceName,
-                &g_VolumeDosCache[i].NtDeviceName, TRUE) == 0) {
-
-            *DosDeviceName = &g_VolumeDosCache[i].DosDeviceName;
-            ExReleaseFastMutex(&g_VolumeDosCacheLock);
-            return TRUE;
-        }
-    }
-
-    *DosDeviceName = NULL;
-    ExReleaseFastMutex(&g_VolumeDosCacheLock);
-    return FALSE;
-}
-
-//
-// 向缓存中添加 NT 设备名到 DOS 路径的映射
-// 内部会复制两个字符串，调用者可自由释放传入的缓冲区
-//
-static NTSTATUS
-UtpVolumeDeviceDosNameCacheAdd(
-    _In_ PUNICODE_STRING NtDeviceName,
-    _In_ PUNICODE_STRING DosDeviceName
-    )
-{
-    ULONG i;
-    PWCHAR buffer;
-    NTSTATUS status = STATUS_NO_MEDIA;
-
-    UtVolumeDosCacheInit();
-    ExAcquireFastMutex(&g_VolumeDosCacheLock);
-
-    for (i = 0; i < VOLUME_DOS_CACHE_MAX_ENTRIES; i++) {
-        if (g_VolumeDosCache[i].NtDeviceName.Buffer == NULL) {
-            //
-            // 复制 NT 设备名
-            //
-            buffer = (PWCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, NtDeviceName->Length, 'vdcn');
-            if (!buffer) {
-                break;
-            }
-            RtlCopyMemory(buffer, NtDeviceName->Buffer, NtDeviceName->Length);
-
-            g_VolumeDosCache[i].NtDeviceName.Buffer = buffer;
-            g_VolumeDosCache[i].NtDeviceName.Length = NtDeviceName->Length;
-            g_VolumeDosCache[i].NtDeviceName.MaximumLength = NtDeviceName->Length;
-
-            //
-            // 复制 DOS 设备名
-            //
-            buffer = (PWCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, DosDeviceName->Length, 'vdcd');
-            if (!buffer) {
-                ExFreePoolWithTag(g_VolumeDosCache[i].NtDeviceName.Buffer, 'vdcn');
-                g_VolumeDosCache[i].NtDeviceName.Buffer = NULL;
-                break;
-            }
-            RtlCopyMemory(buffer, DosDeviceName->Buffer, DosDeviceName->Length);
-
-            g_VolumeDosCache[i].DosDeviceName.Buffer = buffer;
-            g_VolumeDosCache[i].DosDeviceName.Length = DosDeviceName->Length;
-            g_VolumeDosCache[i].DosDeviceName.MaximumLength = DosDeviceName->Length;
-
-            status = STATUS_SUCCESS;
-            break;
-        }
-    }
-
-    ExReleaseFastMutex(&g_VolumeDosCacheLock);
-    return status;
-}
-   
-//
-// 解析并缓存 \SystemRoot 符号链接的目标路径
-// 典型目标: \Device\HarddiskVolume2\Windows
-//
-_IRQL_requires_(PASSIVE_LEVEL)
-static
-NTSTATUS
-UtpResolveSystemRoot(
-    _Outptr_ PUNICODE_STRING *SystemRoot
-    )
-{
-    NTSTATUS status;
-    HANDLE linkHandle = NULL;
-    UNICODE_STRING linkName;
-    OBJECT_ATTRIBUTES objAttr;
-    ULONG returnLength = 0;
-    
-    //
-    // \SystemRoot 符号链接缓存
-    //
-    static UNICODE_STRING WkdpSystemRoot = { 0 };
-
-    if (!SystemRoot) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    if (WkdpSystemRoot.Buffer) {
-        *SystemRoot = &WkdpSystemRoot;
-        return STATUS_SUCCESS;
-    }
-
-    RtlInitUnicodeString(&linkName, L"\\SystemRoot");
-    InitializeObjectAttributes(&objAttr, &linkName,
-        OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-    status = ZwOpenSymbolicLinkObject(&linkHandle, SYMBOLIC_LINK_QUERY, &objAttr);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    WkdpSystemRoot.MaximumLength = 64 * sizeof(WCHAR);
-    WkdpSystemRoot.Length = 0;
-    WkdpSystemRoot.Buffer = (PWCHAR)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, WkdpSystemRoot.MaximumLength, 'usrT');
-    if (!WkdpSystemRoot.Buffer) {
-        ZwClose(linkHandle);
-        return STATUS_NO_MEMORY;
-    }
-
-    status = ZwQuerySymbolicLinkObject(linkHandle, &WkdpSystemRoot, &returnLength);
-    if (status == STATUS_BUFFER_TOO_SMALL) {
-        // 缓冲区不够大，按需重新分配
-        ExFreePoolWithTag(WkdpSystemRoot.Buffer, 'usrT');
-
-        WkdpSystemRoot.Buffer = (PWCHAR)ExAllocatePool2(
-            POOL_FLAG_NON_PAGED, returnLength, 'usrT');
-        if (!WkdpSystemRoot.Buffer) {
-            ZwClose(linkHandle);
-            return STATUS_NO_MEMORY;
-        }
-        WkdpSystemRoot.MaximumLength = (USHORT)returnLength;
-
-        status = ZwQuerySymbolicLinkObject(linkHandle, &WkdpSystemRoot, &returnLength);
-    }
-
-    if (NT_SUCCESS(status)) {
-        WkdpSystemRoot.Length = (USHORT)(returnLength - sizeof(WCHAR));  // 减去终止符
-    }
-
-    *SystemRoot = &WkdpSystemRoot;
-    ZwClose(linkHandle);
-
-    return status;
-}
 
 _Use_decl_annotations_
 NTSTATUS
@@ -614,7 +418,7 @@ CoDowncaseUnicodeString(
         NonPagedPoolNx, downcase->MaximumLength, 'usBf');
     if (!downcase->Buffer) { status = STATUS_NO_MEMORY; goto Cleanup; }
 
-    status = RtlDowncaseUnicodeString(&downcase, Src, FALSE);
+    status = RtlDowncaseUnicodeString(downcase, Src, FALSE);
     if (!NT_SUCCESS(status)) { goto Cleanup; }
 
     *Dst = downcase;
@@ -626,307 +430,6 @@ Cleanup:
     return status;
 }
 
-//
-// 将 NT 路径转换为标准 DOS 路径
-//
-// 优化说明：
-//   1. 优先检测 \Device\HarddiskVolumeX\... 格式，通过 ZwOpenSymbolicLinkObject +
-//      ZwQuerySymbolicLinkObject 遍历 A-Z 盘符符号链接匹配 NT 设备名。
-//      不发 IRP，无 minifilter 递归风险，且 IoVolumeDeviceToDosName 已 deprecated。
-//   2. 引入卷设备→DOS 路径缓存（g_VolumeDosCache），首次查询后直接复用，
-//      后续同设备路径归一化零额外查询开销。
-//   3. RawPath和NormalizedPath均有调用者释放。
-//
-_Use_decl_annotations_
-NTSTATUS
-CoNormalizeDosPath(
-    _In_     PCUNICODE_STRING  RawPath,
-    _Outptr_ PUNICODE_STRING* NormalizedPath
-    )
-{
-    NTSTATUS status;
-    UNICODE_STRING result = { 0 };
-    PUNICODE_STRING trans = NULL;   /* 转小写 */
-    USHORT remainingLen;
-
-    if (!RawPath || !RawPath->Buffer || RawPath->Length == 0 ||
-        !NormalizedPath) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    *NormalizedPath = NULL;
-
-    //
-    // 格式一: \Device\HarddiskVolume...\... → 转换为 DOS 路径
-    //
-    // 从路径中提取卷设备名（\Device\HarddiskVolumeX），查缓存；
-    // 缓存未命中时通过 ZwOpenSymbolicLinkObject + ZwQuerySymbolicLinkObject
-    // 遍历 A-Z 符号链接匹配设备名，解析后加入缓存。
-    //
-    if (RawPath->Length >= (8 * sizeof(WCHAR)) &&
-        RawPath->Buffer[0] == L'\\' &&
-        RawPath->Buffer[1] == L'D' &&
-        RawPath->Buffer[2] == L'e' &&
-        RawPath->Buffer[3] == L'v' &&
-        RawPath->Buffer[4] == L'i' &&
-        RawPath->Buffer[5] == L'c' &&
-        RawPath->Buffer[6] == L'e' &&
-        RawPath->Buffer[7] == L'\\') {
-
-        ULONG pathLen;          // WCHAR 索引
-        ULONG ptr = 8;          // 卷设备名结束位置，跳过 /Device/
-        UNICODE_STRING deviceNtName;
-        PUNICODE_STRING cachedDosName;
-
-        //
-        // 找到 \Device\ 之后卷设备名的末尾（下一个 \ 的位置）
-        //
-        pathLen = RawPath->Length / sizeof(WCHAR);
-        while (ptr < pathLen) {
-            if (RawPath->Buffer[ptr] == L'\\') {
-                break;
-            }
-            ptr++;
-        }
-        // 此时 ptr 指向卷名后的分隔符（或 pathLen）
-
-        //
-        // 构造 NT 设备名字符串（指向 RawPath 内部缓冲区，不复制）
-        //
-        deviceNtName.Buffer = RawPath->Buffer;
-        deviceNtName.Length = (USHORT)(ptr * sizeof(WCHAR));
-        deviceNtName.MaximumLength = deviceNtName.Length;
-
-Retry:
-        //
-        // 查缓存
-        //
-        if (UtpVolumeDeviceDosNameCacheLookup(&deviceNtName, &cachedDosName)) {
-            //
-            // 缓存命中：DOS 前缀 + 剩余路径
-            //
-            remainingLen = RawPath->Length - deviceNtName.Length;
-            USHORT totalLen = cachedDosName->Length + remainingLen;
-
-            result.Buffer = (PWCHAR)ExAllocatePool2(
-                POOL_FLAG_NON_PAGED, totalLen, 'upbp');
-            if (!result.Buffer) {
-                status = STATUS_NO_MEMORY;
-                goto Cleanup;
-            }
-
-            RtlCopyMemory(result.Buffer,
-                cachedDosName->Buffer, cachedDosName->Length);
-            RtlCopyMemory((PUCHAR)result.Buffer + cachedDosName->Length,
-                RawPath->Buffer + ptr, remainingLen);
-            result.Length = totalLen;
-            result.MaximumLength = totalLen;
-
-            goto Convert;
-        }
-
-        //
-        // 缓存未命中：遍历 A-Z 盘符，通过符号链接匹配 NT 设备名
-        // 使用 ZwOpenSymbolicLinkObject + ZwQuerySymbolicLinkObject 而非
-        // IoGetDeviceObjectPointer + IoVolumeDeviceToDosName（deprecated since Vista），
-        // 避免发 IRP 到存储设备栈，无递归风险。
-        //
-            
-        //
-        // 复制 NT 设备名（用于缓存键）
-        //
-        UNICODE_STRING deviceNtCopyName;
-        deviceNtCopyName.Length = deviceNtName.Length;
-        deviceNtCopyName.MaximumLength = deviceNtName.Length;
-        deviceNtCopyName.Buffer = (PWCHAR)ExAllocatePool2(
-            POOL_FLAG_NON_PAGED, deviceNtCopyName.Length, 'vdcn');
-        if (!deviceNtCopyName.Buffer) {
-            status = STATUS_NO_MEMORY;
-            goto Cleanup;
-        }
-        RtlCopyMemory(deviceNtCopyName.Buffer, deviceNtName.Buffer, deviceNtName.Length);
-
-        //
-        // 遍历 A-Z 盘符，在 \DosDevices\ 目录中查询符号链接目标
-        //
-        WCHAR linkName[] = L"\\DosDevices\\ :";  // 13 WCHAR + null
-        UNICODE_STRING us;
-
-        for (WCHAR drive = L'A'; drive <= L'Z'; drive++) {
-            HANDLE linkHandle;
-            OBJECT_ATTRIBUTES oa;
-
-            linkName[12] = drive;
-            RtlInitUnicodeString(&us, linkName);
-            InitializeObjectAttributes(
-                &oa, &us, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-
-            status = ZwOpenSymbolicLinkObject(&linkHandle, SYMBOLIC_LINK_QUERY, &oa);
-            if (!NT_SUCCESS(status)) {
-                continue;  // 此盘符不存在，跳过
-            }
-
-            //
-            // 查询符号链接目标（如 \Device\HarddiskVolume3）
-            //
-            WCHAR targetBuffer[MAX_PATH] = { 0 };
-            us.Buffer        = targetBuffer;
-            us.Length        = 0;
-            us.MaximumLength = sizeof(targetBuffer);
-
-            status = ZwQuerySymbolicLinkObject(linkHandle, &us, NULL);
-            ZwClose(linkHandle);
-
-            if (!NT_SUCCESS(status)) {
-                continue;
-            }
-
-            //
-            // 比较目标设备名与路径中的 NT 设备名
-            //
-            if (RtlCompareUnicodeString(&us, &deviceNtName, TRUE) == 0) {
-                //
-                // 匹配命中！DOS 盘符为 drive:（不加反斜杠，
-                // 避免与后续路径拼接时出现双反斜杠）
-                //
-                WCHAR dosBuffer[3] = { drive, L':', L'\0' };
-                RtlInitUnicodeString(&us, dosBuffer);
-
-                //
-                // 加入缓存，后续查询直接命中
-                //
-                status = UtpVolumeDeviceDosNameCacheAdd(&deviceNtCopyName, &us);
-                ExFreePoolWithTag(deviceNtCopyName.Buffer, 'vdcn');
-                if (NT_SUCCESS(status)) goto Retry;
-                else goto Cleanup;
-            }
-        }
-
-        ExFreePoolWithTag(deviceNtCopyName.Buffer, 'vdcn');
-    }
-    
-    //
-    // 格式二: \??\C:\...  → 直接去掉 \??\ 前缀
-    //
-    if (RawPath->Length >= (4 * sizeof(WCHAR)) &&
-        RawPath->Buffer[0] == L'\\' &&
-        RawPath->Buffer[1] == L'?' &&
-        RawPath->Buffer[2] == L'?' &&
-        RawPath->Buffer[3] == L'\\') {
-
-        USHORT prefixLen = 4;
-
-        result.Length = RawPath->Length - (USHORT)(prefixLen * sizeof(WCHAR));
-        result.MaximumLength = result.Length;
-        result.Buffer = (PWCHAR)ExAllocatePool2(
-            POOL_FLAG_NON_PAGED, result.Length, 'upbp');
-        if (!result.Buffer) {
-            status = STATUS_NO_MEMORY;
-            goto Cleanup;
-        }
-        RtlCopyMemory(result.Buffer, RawPath->Buffer + prefixLen, result.Length);
-
-        goto Convert;
-    }
-
-    //
-    // 格式三: \SystemRoot\System32\... → 解析符号链接后递归归一化
-    //
-    // \SystemRoot 是 NT 命名空间中的一个符号链接，指向 Windows 系统根目录
-    // （如 \Device\HarddiskVolume2\Windows），需要先解析再走格式一的流程。
-    //
-    if (RawPath->Length >= (12 * sizeof(WCHAR)) &&
-        RawPath->Buffer[0] == L'\\' &&
-        RawPath->Buffer[1] == L'S' &&
-        RawPath->Buffer[2] == L'y' &&
-        RawPath->Buffer[3] == L's' &&
-        RawPath->Buffer[4] == L't' &&
-        RawPath->Buffer[5] == L'e' &&
-        RawPath->Buffer[6] == L'm' &&
-        RawPath->Buffer[7] == L'R' &&
-        RawPath->Buffer[8] == L'o' &&
-        RawPath->Buffer[9] == L'o' &&
-        RawPath->Buffer[10] == L't' &&
-        RawPath->Buffer[11] == L'\\') {
-
-        PUNICODE_STRING systemRoot;
-
-        // 解析 \SystemRoot 符号链接（有缓存，仅首次真实查询）
-        status = UtpResolveSystemRoot(&systemRoot);
-        if (!NT_SUCCESS(status)) {
-            goto Cleanup;
-        }
-
-        // 剩余路径部分（跳过 \SystemRoot\，12 个 WCHAR）
-        remainingLen = RawPath->Length - (12 * sizeof(WCHAR));
-
-        // 分配新路径：目标路径 + 剩余部分
-        result.Length = systemRoot->Length + remainingLen;
-        result.MaximumLength = result.Length;
-        result.Buffer = (PWCHAR)ExAllocatePool2(
-            POOL_FLAG_NON_PAGED, result.Length, 'upbp');
-        if (!result.Buffer) {
-            goto Cleanup;
-        }
-
-        RtlCopyMemory(result.Buffer,
-            systemRoot->Buffer, systemRoot->Length);
-        RtlCopyMemory((PUCHAR)result.Buffer + systemRoot->Length,
-            RawPath->Buffer + 12, remainingLen);
-
-        // 递归调用自身处理 \Device\HarddiskVolumeX\Windows\... 格式
-        status = CoNormalizeDosPath(&result, NormalizedPath);
-
-        /* 此时路径已经转小写，释放返回 */
-        ExFreePoolWithTag(result.Buffer, 'upbp');
-        return status;
-    }
-    
-    //
-    // [兜底] 无法识别的路径格式或者已经是Dos风格的路径，直接复制原文
-    //
-    result.Length = RawPath->Length;
-    result.MaximumLength = RawPath->Length;
-    result.Buffer = (PWCHAR)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, result.Length, 'upbp');
-    if (!result.Buffer) {
-        status = STATUS_NO_MEMORY;
-        goto Cleanup;
-    }
-    RtlCopyMemory(result.Buffer, RawPath->Buffer, RawPath->Length);
- 
-Convert:
-    trans = (PUNICODE_STRING)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, sizeof(UNICODE_STRING), 'usTs');
-    if (!trans) {
-        status = STATUS_NO_MEMORY;
-        goto Cleanup;
-    }
-
-    trans->Length = result.Length;
-    trans->MaximumLength = result.Length + sizeof(WCHAR);
-    trans->Buffer = ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, trans->MaximumLength, 'usTs');
-    if (!trans) {
-        status = STATUS_NO_MEMORY;
-        goto Cleanup;
-    }
-
-    /* 将标准化后的路径转小写 */
-    status = RtlDowncaseUnicodeString(trans, &result, FALSE);
-    if (NT_SUCCESS(status)) {
-        // 释放result.buffer内存
-        ExFreePoolWithTag(result.Buffer, 'upbp');
-
-        *NormalizedPath = trans;
-        return STATUS_SUCCESS;
-    }
-
-Cleanup:
-    if (result.Buffer) ExFreePoolWithTag(result.Buffer, 'upbp');
-    if (trans && trans->Buffer) ExFreePoolWithTag(trans->Buffer, 'usTs');
-    if (trans) ExFreePoolWithTag(trans, 'usTs');
-    return status;
-}
 
 //
 // 校验文件签名
@@ -942,77 +445,419 @@ WkdValidateSignature(
 }
 
 //
-// 计算熵值（Shannon 整数熵 ×1000，MmMonitorCalculateEntropy）
+// 熵计算（统一核心，2026-09 收敛全驱动 4 套独立实现）
+//   算法：频次直查 + 超界移位插值的定点 log2（×4096 精度表覆盖 1..4096，
+//         >4096 右移 1 位 +4096）——短输入零量化失真（Npm/Msp 正解），
+//         长输入误差 <0.05%（旧 floor(log2) 差近似系统低估 ±12%）。
+//   输出：熵 ×1000（0~8000）统一尺度；各域旧尺度由
+//         CoEntropyX1000ToX100 / ToPercent / ToQ16 / ToX1024 转换。
+//   IRQL：DISPATCH_LEVEL（纯内存 + 只读表，无锁无分配）。
 //
-_IRQL_requires_(PASSIVE_LEVEL)
-ULONG
-WkdCalculateEntropy(
-    _In_ PVOID Buffer,
-    _In_ ULONG Size
+#define WKD_ENTROPY_MAX_X1000           8000    /* 8 bit ×1000 */
+#define WKD_ENTROPY_LOG2_SCALE          4096    /* log2 定点精度（12-bit） */
+#define WKD_ENTROPY_LOG2_TABLE_END      4096    /* 表覆盖上界（>此值移位插值） */
+/*
+ * 定点 log2 表（脚本生成，勿手改）：g_WkdEntropyLog2Table[i] = round(log2(i) * 4096)，
+ * i = 0..4096；>4096 的频次由 CopCalculateEntropyWithLog2Fixed 右移插值（每移 1 位 +4096）。
+ * 原独立文件 EntropyTable.h 已并入本文件（static 内链接，2026-09-21）。
+ */
+static const USHORT g_WkdEntropyLog2Table[4097] = {
+    /*    0..15   */ 0, 0, 4096, 6492, 8192, 9511, 10588, 11499, 12288, 12984, 13607, 14170, 14684, 15157, 15595, 16003,
+    /*   16..31   */ 16384, 16742, 17080, 17400, 17703, 17991, 18266, 18529, 18780, 19021, 19253, 19476, 19691, 19898, 20099, 20292,
+    /*   32..47   */ 20480, 20662, 20838, 21010, 21176, 21338, 21496, 21649, 21799, 21945, 22087, 22226, 22362, 22495, 22625, 22752,
+    /*   48..63   */ 22876, 22998, 23117, 23234, 23349, 23462, 23572, 23680, 23787, 23892, 23994, 24095, 24195, 24292, 24388, 24483,
+    /*   64..79   */ 24576, 24668, 24758, 24847, 24934, 25021, 25106, 25189, 25272, 25354, 25434, 25513, 25592, 25669, 25745, 25820,
+    /*   80..95   */ 25895, 25968, 26041, 26112, 26183, 26253, 26322, 26390, 26458, 26525, 26591, 26656, 26721, 26784, 26848, 26910,
+    /*   96..111  */ 26972, 27033, 27094, 27154, 27213, 27272, 27330, 27388, 27445, 27502, 27558, 27613, 27668, 27722, 27776, 27830,
+    /*  112..127  */ 27883, 27935, 27988, 28039, 28090, 28141, 28191, 28241, 28291, 28340, 28388, 28437, 28484, 28532, 28579, 28626,
+    /*  128..143  */ 28672, 28718, 28764, 28809, 28854, 28898, 28943, 28987, 29030, 29074, 29117, 29159, 29202, 29244, 29285, 29327,
+    /*  144..159  */ 29368, 29409, 29450, 29490, 29530, 29570, 29609, 29649, 29688, 29726, 29765, 29803, 29841, 29879, 29916, 29954,
+    /*  160..175  */ 29991, 30027, 30064, 30100, 30137, 30172, 30208, 30244, 30279, 30314, 30349, 30384, 30418, 30452, 30486, 30520,
+    /*  176..191  */ 30554, 30587, 30621, 30654, 30687, 30719, 30752, 30784, 30817, 30849, 30880, 30912, 30944, 30975, 31006, 31037,
+    /*  192..207  */ 31068, 31099, 31129, 31160, 31190, 31220, 31250, 31280, 31309, 31339, 31368, 31397, 31426, 31455, 31484, 31513,
+    /*  208..223  */ 31541, 31569, 31598, 31626, 31654, 31681, 31709, 31737, 31764, 31791, 31818, 31846, 31872, 31899, 31926, 31952,
+    /*  224..239  */ 31979, 32005, 32031, 32058, 32084, 32109, 32135, 32161, 32186, 32212, 32237, 32262, 32287, 32312, 32337, 32362,
+    /*  240..255  */ 32387, 32411, 32436, 32460, 32484, 32508, 32533, 32557, 32580, 32604, 32628, 32651, 32675, 32698, 32722, 32745,
+    /*  256..271  */ 32768, 32791, 32814, 32837, 32860, 32882, 32905, 32927, 32950, 32972, 32994, 33017, 33039, 33061, 33083, 33104,
+    /*  272..287  */ 33126, 33148, 33170, 33191, 33213, 33234, 33255, 33276, 33298, 33319, 33340, 33361, 33381, 33402, 33423, 33443,
+    /*  288..303  */ 33464, 33484, 33505, 33525, 33546, 33566, 33586, 33606, 33626, 33646, 33666, 33686, 33705, 33725, 33745, 33764,
+    /*  304..319  */ 33784, 33803, 33822, 33842, 33861, 33880, 33899, 33918, 33937, 33956, 33975, 33994, 34012, 34031, 34050, 34068,
+    /*  320..335  */ 34087, 34105, 34123, 34142, 34160, 34178, 34196, 34214, 34233, 34251, 34268, 34286, 34304, 34322, 34340, 34357,
+    /*  336..351  */ 34375, 34392, 34410, 34427, 34445, 34462, 34480, 34497, 34514, 34531, 34548, 34565, 34582, 34599, 34616, 34633,
+    /*  352..367  */ 34650, 34667, 34683, 34700, 34717, 34733, 34750, 34766, 34783, 34799, 34815, 34832, 34848, 34864, 34880, 34896,
+    /*  368..383  */ 34913, 34929, 34945, 34960, 34976, 34992, 35008, 35024, 35040, 35055, 35071, 35087, 35102, 35118, 35133, 35149,
+    /*  384..399  */ 35164, 35179, 35195, 35210, 35225, 35240, 35256, 35271, 35286, 35301, 35316, 35331, 35346, 35361, 35376, 35390,
+    /*  400..415  */ 35405, 35420, 35435, 35449, 35464, 35479, 35493, 35508, 35522, 35537, 35551, 35566, 35580, 35594, 35609, 35623,
+    /*  416..431  */ 35637, 35651, 35665, 35679, 35694, 35708, 35722, 35736, 35750, 35763, 35777, 35791, 35805, 35819, 35833, 35846,
+    /*  432..447  */ 35860, 35874, 35887, 35901, 35914, 35928, 35942, 35955, 35968, 35982, 35995, 36009, 36022, 36035, 36048, 36062,
+    /*  448..463  */ 36075, 36088, 36101, 36114, 36127, 36141, 36154, 36167, 36180, 36192, 36205, 36218, 36231, 36244, 36257, 36270,
+    /*  464..479  */ 36282, 36295, 36308, 36320, 36333, 36346, 36358, 36371, 36383, 36396, 36408, 36421, 36433, 36446, 36458, 36470,
+    /*  480..495  */ 36483, 36495, 36507, 36519, 36532, 36544, 36556, 36568, 36580, 36592, 36604, 36617, 36629, 36641, 36653, 36664,
+    /*  496..511  */ 36676, 36688, 36700, 36712, 36724, 36736, 36747, 36759, 36771, 36783, 36794, 36806, 36818, 36829, 36841, 36852,
+    /*  512..527  */ 36864, 36876, 36887, 36899, 36910, 36921, 36933, 36944, 36956, 36967, 36978, 36990, 37001, 37012, 37023, 37035,
+    /*  528..543  */ 37046, 37057, 37068, 37079, 37090, 37102, 37113, 37124, 37135, 37146, 37157, 37168, 37179, 37190, 37200, 37211,
+    /*  544..559  */ 37222, 37233, 37244, 37255, 37266, 37276, 37287, 37298, 37309, 37319, 37330, 37341, 37351, 37362, 37372, 37383,
+    /*  560..575  */ 37394, 37404, 37415, 37425, 37436, 37446, 37457, 37467, 37477, 37488, 37498, 37508, 37519, 37529, 37539, 37550,
+    /*  576..591  */ 37560, 37570, 37580, 37591, 37601, 37611, 37621, 37631, 37642, 37652, 37662, 37672, 37682, 37692, 37702, 37712,
+    /*  592..607  */ 37722, 37732, 37742, 37752, 37762, 37772, 37782, 37791, 37801, 37811, 37821, 37831, 37841, 37850, 37860, 37870,
+    /*  608..623  */ 37880, 37889, 37899, 37909, 37918, 37928, 37938, 37947, 37957, 37966, 37976, 37985, 37995, 38005, 38014, 38024,
+    /*  624..639  */ 38033, 38042, 38052, 38061, 38071, 38080, 38090, 38099, 38108, 38118, 38127, 38136, 38146, 38155, 38164, 38173,
+    /*  640..655  */ 38183, 38192, 38201, 38210, 38219, 38229, 38238, 38247, 38256, 38265, 38274, 38283, 38292, 38301, 38310, 38320,
+    /*  656..671  */ 38329, 38338, 38347, 38355, 38364, 38373, 38382, 38391, 38400, 38409, 38418, 38427, 38436, 38444, 38453, 38462,
+    /*  672..687  */ 38471, 38480, 38488, 38497, 38506, 38515, 38523, 38532, 38541, 38550, 38558, 38567, 38576, 38584, 38593, 38601,
+    /*  688..703  */ 38610, 38619, 38627, 38636, 38644, 38653, 38661, 38670, 38678, 38687, 38695, 38704, 38712, 38721, 38729, 38737,
+    /*  704..719  */ 38746, 38754, 38763, 38771, 38779, 38788, 38796, 38804, 38813, 38821, 38829, 38837, 38846, 38854, 38862, 38870,
+    /*  720..735  */ 38879, 38887, 38895, 38903, 38911, 38920, 38928, 38936, 38944, 38952, 38960, 38968, 38976, 38984, 38992, 39000,
+    /*  736..751  */ 39009, 39017, 39025, 39033, 39041, 39049, 39056, 39064, 39072, 39080, 39088, 39096, 39104, 39112, 39120, 39128,
+    /*  752..767  */ 39136, 39143, 39151, 39159, 39167, 39175, 39183, 39190, 39198, 39206, 39214, 39221, 39229, 39237, 39245, 39252,
+    /*  768..783  */ 39260, 39268, 39275, 39283, 39291, 39298, 39306, 39314, 39321, 39329, 39336, 39344, 39352, 39359, 39367, 39374,
+    /*  784..799  */ 39382, 39389, 39397, 39404, 39412, 39419, 39427, 39434, 39442, 39449, 39457, 39464, 39472, 39479, 39486, 39494,
+    /*  800..815  */ 39501, 39509, 39516, 39523, 39531, 39538, 39545, 39553, 39560, 39567, 39575, 39582, 39589, 39596, 39604, 39611,
+    /*  816..831  */ 39618, 39625, 39633, 39640, 39647, 39654, 39662, 39669, 39676, 39683, 39690, 39697, 39705, 39712, 39719, 39726,
+    /*  832..847  */ 39733, 39740, 39747, 39754, 39761, 39768, 39775, 39783, 39790, 39797, 39804, 39811, 39818, 39825, 39832, 39839,
+    /*  848..863  */ 39846, 39853, 39859, 39866, 39873, 39880, 39887, 39894, 39901, 39908, 39915, 39922, 39929, 39935, 39942, 39949,
+    /*  864..879  */ 39956, 39963, 39970, 39977, 39983, 39990, 39997, 40004, 40010, 40017, 40024, 40031, 40038, 40044, 40051, 40058,
+    /*  880..895  */ 40064, 40071, 40078, 40085, 40091, 40098, 40105, 40111, 40118, 40125, 40131, 40138, 40144, 40151, 40158, 40164,
+    /*  896..911  */ 40171, 40178, 40184, 40191, 40197, 40204, 40210, 40217, 40223, 40230, 40237, 40243, 40250, 40256, 40263, 40269,
+    /*  912..927  */ 40276, 40282, 40288, 40295, 40301, 40308, 40314, 40321, 40327, 40334, 40340, 40346, 40353, 40359, 40366, 40372,
+    /*  928..943  */ 40378, 40385, 40391, 40397, 40404, 40410, 40416, 40423, 40429, 40435, 40442, 40448, 40454, 40460, 40467, 40473,
+    /*  944..959  */ 40479, 40486, 40492, 40498, 40504, 40511, 40517, 40523, 40529, 40535, 40542, 40548, 40554, 40560, 40566, 40572,
+    /*  960..975  */ 40579, 40585, 40591, 40597, 40603, 40609, 40615, 40622, 40628, 40634, 40640, 40646, 40652, 40658, 40664, 40670,
+    /*  976..991  */ 40676, 40682, 40688, 40694, 40700, 40706, 40713, 40719, 40725, 40731, 40737, 40743, 40749, 40754, 40760, 40766,
+    /*  992..1007 */ 40772, 40778, 40784, 40790, 40796, 40802, 40808, 40814, 40820, 40826, 40832, 40838, 40843, 40849, 40855, 40861,
+    /* 1008..1023 */ 40867, 40873, 40879, 40884, 40890, 40896, 40902, 40908, 40914, 40919, 40925, 40931, 40937, 40943, 40948, 40954,
+    /* 1024..1039 */ 40960, 40966, 40972, 40977, 40983, 40989, 40995, 41000, 41006, 41012, 41017, 41023, 41029, 41035, 41040, 41046,
+    /* 1040..1055 */ 41052, 41057, 41063, 41069, 41074, 41080, 41086, 41091, 41097, 41103, 41108, 41114, 41119, 41125, 41131, 41136,
+    /* 1056..1071 */ 41142, 41147, 41153, 41159, 41164, 41170, 41175, 41181, 41186, 41192, 41198, 41203, 41209, 41214, 41220, 41225,
+    /* 1072..1087 */ 41231, 41236, 41242, 41247, 41253, 41258, 41264, 41269, 41275, 41280, 41286, 41291, 41296, 41302, 41307, 41313,
+    /* 1088..1103 */ 41318, 41324, 41329, 41335, 41340, 41345, 41351, 41356, 41362, 41367, 41372, 41378, 41383, 41388, 41394, 41399,
+    /* 1104..1119 */ 41405, 41410, 41415, 41421, 41426, 41431, 41437, 41442, 41447, 41452, 41458, 41463, 41468, 41474, 41479, 41484,
+    /* 1120..1135 */ 41490, 41495, 41500, 41505, 41511, 41516, 41521, 41526, 41532, 41537, 41542, 41547, 41553, 41558, 41563, 41568,
+    /* 1136..1151 */ 41573, 41579, 41584, 41589, 41594, 41599, 41604, 41610, 41615, 41620, 41625, 41630, 41635, 41641, 41646, 41651,
+    /* 1152..1167 */ 41656, 41661, 41666, 41671, 41676, 41682, 41687, 41692, 41697, 41702, 41707, 41712, 41717, 41722, 41727, 41732,
+    /* 1168..1183 */ 41738, 41743, 41748, 41753, 41758, 41763, 41768, 41773, 41778, 41783, 41788, 41793, 41798, 41803, 41808, 41813,
+    /* 1184..1199 */ 41818, 41823, 41828, 41833, 41838, 41843, 41848, 41853, 41858, 41863, 41868, 41873, 41878, 41882, 41887, 41892,
+    /* 1200..1215 */ 41897, 41902, 41907, 41912, 41917, 41922, 41927, 41932, 41937, 41941, 41946, 41951, 41956, 41961, 41966, 41971,
+    /* 1216..1231 */ 41976, 41980, 41985, 41990, 41995, 42000, 42005, 42009, 42014, 42019, 42024, 42029, 42034, 42038, 42043, 42048,
+    /* 1232..1247 */ 42053, 42058, 42062, 42067, 42072, 42077, 42081, 42086, 42091, 42096, 42101, 42105, 42110, 42115, 42120, 42124,
+    /* 1248..1263 */ 42129, 42134, 42138, 42143, 42148, 42153, 42157, 42162, 42167, 42171, 42176, 42181, 42186, 42190, 42195, 42200,
+    /* 1264..1279 */ 42204, 42209, 42214, 42218, 42223, 42228, 42232, 42237, 42242, 42246, 42251, 42255, 42260, 42265, 42269, 42274,
+    /* 1280..1295 */ 42279, 42283, 42288, 42292, 42297, 42302, 42306, 42311, 42315, 42320, 42325, 42329, 42334, 42338, 42343, 42347,
+    /* 1296..1311 */ 42352, 42357, 42361, 42366, 42370, 42375, 42379, 42384, 42388, 42393, 42397, 42402, 42406, 42411, 42416, 42420,
+    /* 1312..1327 */ 42425, 42429, 42434, 42438, 42443, 42447, 42451, 42456, 42460, 42465, 42469, 42474, 42478, 42483, 42487, 42492,
+    /* 1328..1343 */ 42496, 42501, 42505, 42509, 42514, 42518, 42523, 42527, 42532, 42536, 42540, 42545, 42549, 42554, 42558, 42563,
+    /* 1344..1359 */ 42567, 42571, 42576, 42580, 42584, 42589, 42593, 42598, 42602, 42606, 42611, 42615, 42619, 42624, 42628, 42633,
+    /* 1360..1375 */ 42637, 42641, 42646, 42650, 42654, 42659, 42663, 42667, 42672, 42676, 42680, 42684, 42689, 42693, 42697, 42702,
+    /* 1376..1391 */ 42706, 42710, 42715, 42719, 42723, 42727, 42732, 42736, 42740, 42745, 42749, 42753, 42757, 42762, 42766, 42770,
+    /* 1392..1407 */ 42774, 42779, 42783, 42787, 42791, 42795, 42800, 42804, 42808, 42812, 42817, 42821, 42825, 42829, 42833, 42838,
+    /* 1408..1423 */ 42842, 42846, 42850, 42854, 42859, 42863, 42867, 42871, 42875, 42879, 42884, 42888, 42892, 42896, 42900, 42904,
+    /* 1424..1439 */ 42909, 42913, 42917, 42921, 42925, 42929, 42933, 42938, 42942, 42946, 42950, 42954, 42958, 42962, 42966, 42971,
+    /* 1440..1455 */ 42975, 42979, 42983, 42987, 42991, 42995, 42999, 43003, 43007, 43011, 43016, 43020, 43024, 43028, 43032, 43036,
+    /* 1456..1471 */ 43040, 43044, 43048, 43052, 43056, 43060, 43064, 43068, 43072, 43076, 43080, 43084, 43088, 43092, 43096, 43100,
+    /* 1472..1487 */ 43105, 43109, 43113, 43117, 43121, 43125, 43129, 43133, 43137, 43141, 43145, 43149, 43152, 43156, 43160, 43164,
+    /* 1488..1503 */ 43168, 43172, 43176, 43180, 43184, 43188, 43192, 43196, 43200, 43204, 43208, 43212, 43216, 43220, 43224, 43228,
+    /* 1504..1519 */ 43232, 43236, 43239, 43243, 43247, 43251, 43255, 43259, 43263, 43267, 43271, 43275, 43279, 43282, 43286, 43290,
+    /* 1520..1535 */ 43294, 43298, 43302, 43306, 43310, 43314, 43317, 43321, 43325, 43329, 43333, 43337, 43341, 43344, 43348, 43352,
+    /* 1536..1551 */ 43356, 43360, 43364, 43368, 43371, 43375, 43379, 43383, 43387, 43391, 43394, 43398, 43402, 43406, 43410, 43413,
+    /* 1552..1567 */ 43417, 43421, 43425, 43429, 43432, 43436, 43440, 43444, 43448, 43451, 43455, 43459, 43463, 43467, 43470, 43474,
+    /* 1568..1583 */ 43478, 43482, 43485, 43489, 43493, 43497, 43500, 43504, 43508, 43512, 43515, 43519, 43523, 43527, 43530, 43534,
+    /* 1584..1599 */ 43538, 43542, 43545, 43549, 43553, 43556, 43560, 43564, 43568, 43571, 43575, 43579, 43582, 43586, 43590, 43594,
+    /* 1600..1615 */ 43597, 43601, 43605, 43608, 43612, 43616, 43619, 43623, 43627, 43630, 43634, 43638, 43641, 43645, 43649, 43652,
+    /* 1616..1631 */ 43656, 43660, 43663, 43667, 43671, 43674, 43678, 43682, 43685, 43689, 43692, 43696, 43700, 43703, 43707, 43711,
+    /* 1632..1647 */ 43714, 43718, 43721, 43725, 43729, 43732, 43736, 43740, 43743, 43747, 43750, 43754, 43758, 43761, 43765, 43768,
+    /* 1648..1663 */ 43772, 43775, 43779, 43783, 43786, 43790, 43793, 43797, 43801, 43804, 43808, 43811, 43815, 43818, 43822, 43825,
+    /* 1664..1679 */ 43829, 43833, 43836, 43840, 43843, 43847, 43850, 43854, 43857, 43861, 43864, 43868, 43871, 43875, 43879, 43882,
+    /* 1680..1695 */ 43886, 43889, 43893, 43896, 43900, 43903, 43907, 43910, 43914, 43917, 43921, 43924, 43928, 43931, 43935, 43938,
+    /* 1696..1711 */ 43942, 43945, 43949, 43952, 43955, 43959, 43962, 43966, 43969, 43973, 43976, 43980, 43983, 43987, 43990, 43994,
+    /* 1712..1727 */ 43997, 44000, 44004, 44007, 44011, 44014, 44018, 44021, 44025, 44028, 44031, 44035, 44038, 44042, 44045, 44049,
+    /* 1728..1743 */ 44052, 44055, 44059, 44062, 44066, 44069, 44073, 44076, 44079, 44083, 44086, 44090, 44093, 44096, 44100, 44103,
+    /* 1744..1759 */ 44106, 44110, 44113, 44117, 44120, 44123, 44127, 44130, 44134, 44137, 44140, 44144, 44147, 44150, 44154, 44157,
+    /* 1760..1775 */ 44160, 44164, 44167, 44171, 44174, 44177, 44181, 44184, 44187, 44191, 44194, 44197, 44201, 44204, 44207, 44211,
+    /* 1776..1791 */ 44214, 44217, 44221, 44224, 44227, 44231, 44234, 44237, 44240, 44244, 44247, 44250, 44254, 44257, 44260, 44264,
+    /* 1792..1807 */ 44267, 44270, 44274, 44277, 44280, 44283, 44287, 44290, 44293, 44297, 44300, 44303, 44306, 44310, 44313, 44316,
+    /* 1808..1823 */ 44319, 44323, 44326, 44329, 44333, 44336, 44339, 44342, 44346, 44349, 44352, 44355, 44359, 44362, 44365, 44368,
+    /* 1824..1839 */ 44372, 44375, 44378, 44381, 44384, 44388, 44391, 44394, 44397, 44401, 44404, 44407, 44410, 44413, 44417, 44420,
+    /* 1840..1855 */ 44423, 44426, 44430, 44433, 44436, 44439, 44442, 44446, 44449, 44452, 44455, 44458, 44462, 44465, 44468, 44471,
+    /* 1856..1871 */ 44474, 44477, 44481, 44484, 44487, 44490, 44493, 44497, 44500, 44503, 44506, 44509, 44512, 44516, 44519, 44522,
+    /* 1872..1887 */ 44525, 44528, 44531, 44534, 44538, 44541, 44544, 44547, 44550, 44553, 44556, 44560, 44563, 44566, 44569, 44572,
+    /* 1888..1903 */ 44575, 44578, 44582, 44585, 44588, 44591, 44594, 44597, 44600, 44603, 44607, 44610, 44613, 44616, 44619, 44622,
+    /* 1904..1919 */ 44625, 44628, 44631, 44634, 44638, 44641, 44644, 44647, 44650, 44653, 44656, 44659, 44662, 44665, 44668, 44672,
+    /* 1920..1935 */ 44675, 44678, 44681, 44684, 44687, 44690, 44693, 44696, 44699, 44702, 44705, 44708, 44711, 44714, 44718, 44721,
+    /* 1936..1951 */ 44724, 44727, 44730, 44733, 44736, 44739, 44742, 44745, 44748, 44751, 44754, 44757, 44760, 44763, 44766, 44769,
+    /* 1952..1967 */ 44772, 44775, 44778, 44781, 44784, 44787, 44790, 44793, 44796, 44799, 44802, 44806, 44809, 44812, 44815, 44818,
+    /* 1968..1983 */ 44821, 44824, 44827, 44830, 44833, 44836, 44839, 44842, 44845, 44848, 44850, 44853, 44856, 44859, 44862, 44865,
+    /* 1984..1999 */ 44868, 44871, 44874, 44877, 44880, 44883, 44886, 44889, 44892, 44895, 44898, 44901, 44904, 44907, 44910, 44913,
+    /* 2000..2015 */ 44916, 44919, 44922, 44925, 44928, 44931, 44934, 44936, 44939, 44942, 44945, 44948, 44951, 44954, 44957, 44960,
+    /* 2016..2031 */ 44963, 44966, 44969, 44972, 44975, 44978, 44980, 44983, 44986, 44989, 44992, 44995, 44998, 45001, 45004, 45007,
+    /* 2032..2047 */ 45010, 45013, 45015, 45018, 45021, 45024, 45027, 45030, 45033, 45036, 45039, 45042, 45044, 45047, 45050, 45053,
+    /* 2048..2063 */ 45056, 45059, 45062, 45065, 45068, 45070, 45073, 45076, 45079, 45082, 45085, 45088, 45091, 45093, 45096, 45099,
+    /* 2064..2079 */ 45102, 45105, 45108, 45111, 45113, 45116, 45119, 45122, 45125, 45128, 45131, 45133, 45136, 45139, 45142, 45145,
+    /* 2080..2095 */ 45148, 45150, 45153, 45156, 45159, 45162, 45165, 45167, 45170, 45173, 45176, 45179, 45182, 45184, 45187, 45190,
+    /* 2096..2111 */ 45193, 45196, 45199, 45201, 45204, 45207, 45210, 45213, 45215, 45218, 45221, 45224, 45227, 45229, 45232, 45235,
+    /* 2112..2127 */ 45238, 45241, 45243, 45246, 45249, 45252, 45255, 45257, 45260, 45263, 45266, 45269, 45271, 45274, 45277, 45280,
+    /* 2128..2143 */ 45282, 45285, 45288, 45291, 45294, 45296, 45299, 45302, 45305, 45307, 45310, 45313, 45316, 45318, 45321, 45324,
+    /* 2144..2159 */ 45327, 45329, 45332, 45335, 45338, 45340, 45343, 45346, 45349, 45351, 45354, 45357, 45360, 45362, 45365, 45368,
+    /* 2160..2175 */ 45371, 45373, 45376, 45379, 45382, 45384, 45387, 45390, 45392, 45395, 45398, 45401, 45403, 45406, 45409, 45412,
+    /* 2176..2191 */ 45414, 45417, 45420, 45422, 45425, 45428, 45431, 45433, 45436, 45439, 45441, 45444, 45447, 45449, 45452, 45455,
+    /* 2192..2207 */ 45458, 45460, 45463, 45466, 45468, 45471, 45474, 45476, 45479, 45482, 45484, 45487, 45490, 45492, 45495, 45498,
+    /* 2208..2223 */ 45501, 45503, 45506, 45509, 45511, 45514, 45517, 45519, 45522, 45525, 45527, 45530, 45533, 45535, 45538, 45541,
+    /* 2224..2239 */ 45543, 45546, 45548, 45551, 45554, 45556, 45559, 45562, 45564, 45567, 45570, 45572, 45575, 45578, 45580, 45583,
+    /* 2240..2255 */ 45586, 45588, 45591, 45593, 45596, 45599, 45601, 45604, 45607, 45609, 45612, 45614, 45617, 45620, 45622, 45625,
+    /* 2256..2271 */ 45628, 45630, 45633, 45635, 45638, 45641, 45643, 45646, 45649, 45651, 45654, 45656, 45659, 45662, 45664, 45667,
+    /* 2272..2287 */ 45669, 45672, 45675, 45677, 45680, 45682, 45685, 45688, 45690, 45693, 45695, 45698, 45700, 45703, 45706, 45708,
+    /* 2288..2303 */ 45711, 45713, 45716, 45719, 45721, 45724, 45726, 45729, 45731, 45734, 45737, 45739, 45742, 45744, 45747, 45749,
+    /* 2304..2319 */ 45752, 45755, 45757, 45760, 45762, 45765, 45767, 45770, 45772, 45775, 45778, 45780, 45783, 45785, 45788, 45790,
+    /* 2320..2335 */ 45793, 45795, 45798, 45801, 45803, 45806, 45808, 45811, 45813, 45816, 45818, 45821, 45823, 45826, 45828, 45831,
+    /* 2336..2351 */ 45834, 45836, 45839, 45841, 45844, 45846, 45849, 45851, 45854, 45856, 45859, 45861, 45864, 45866, 45869, 45871,
+    /* 2352..2367 */ 45874, 45876, 45879, 45881, 45884, 45886, 45889, 45891, 45894, 45896, 45899, 45901, 45904, 45906, 45909, 45911,
+    /* 2368..2383 */ 45914, 45916, 45919, 45921, 45924, 45926, 45929, 45931, 45934, 45936, 45939, 45941, 45944, 45946, 45949, 45951,
+    /* 2384..2399 */ 45954, 45956, 45959, 45961, 45964, 45966, 45969, 45971, 45974, 45976, 45978, 45981, 45983, 45986, 45988, 45991,
+    /* 2400..2415 */ 45993, 45996, 45998, 46001, 46003, 46006, 46008, 46010, 46013, 46015, 46018, 46020, 46023, 46025, 46028, 46030,
+    /* 2416..2431 */ 46033, 46035, 46037, 46040, 46042, 46045, 46047, 46050, 46052, 46054, 46057, 46059, 46062, 46064, 46067, 46069,
+    /* 2432..2447 */ 46072, 46074, 46076, 46079, 46081, 46084, 46086, 46088, 46091, 46093, 46096, 46098, 46101, 46103, 46105, 46108,
+    /* 2448..2463 */ 46110, 46113, 46115, 46117, 46120, 46122, 46125, 46127, 46130, 46132, 46134, 46137, 46139, 46142, 46144, 46146,
+    /* 2464..2479 */ 46149, 46151, 46154, 46156, 46158, 46161, 46163, 46166, 46168, 46170, 46173, 46175, 46177, 46180, 46182, 46185,
+    /* 2480..2495 */ 46187, 46189, 46192, 46194, 46197, 46199, 46201, 46204, 46206, 46208, 46211, 46213, 46216, 46218, 46220, 46223,
+    /* 2496..2511 */ 46225, 46227, 46230, 46232, 46234, 46237, 46239, 46242, 46244, 46246, 46249, 46251, 46253, 46256, 46258, 46260,
+    /* 2512..2527 */ 46263, 46265, 46267, 46270, 46272, 46275, 46277, 46279, 46282, 46284, 46286, 46289, 46291, 46293, 46296, 46298,
+    /* 2528..2543 */ 46300, 46303, 46305, 46307, 46310, 46312, 46314, 46317, 46319, 46321, 46324, 46326, 46328, 46331, 46333, 46335,
+    /* 2544..2559 */ 46338, 46340, 46342, 46345, 46347, 46349, 46351, 46354, 46356, 46358, 46361, 46363, 46365, 46368, 46370, 46372,
+    /* 2560..2575 */ 46375, 46377, 46379, 46382, 46384, 46386, 46388, 46391, 46393, 46395, 46398, 46400, 46402, 46405, 46407, 46409,
+    /* 2576..2591 */ 46411, 46414, 46416, 46418, 46421, 46423, 46425, 46427, 46430, 46432, 46434, 46437, 46439, 46441, 46443, 46446,
+    /* 2592..2607 */ 46448, 46450, 46453, 46455, 46457, 46459, 46462, 46464, 46466, 46469, 46471, 46473, 46475, 46478, 46480, 46482,
+    /* 2608..2623 */ 46484, 46487, 46489, 46491, 46493, 46496, 46498, 46500, 46502, 46505, 46507, 46509, 46512, 46514, 46516, 46518,
+    /* 2624..2639 */ 46521, 46523, 46525, 46527, 46530, 46532, 46534, 46536, 46539, 46541, 46543, 46545, 46547, 46550, 46552, 46554,
+    /* 2640..2655 */ 46556, 46559, 46561, 46563, 46565, 46568, 46570, 46572, 46574, 46577, 46579, 46581, 46583, 46585, 46588, 46590,
+    /* 2656..2671 */ 46592, 46594, 46597, 46599, 46601, 46603, 46605, 46608, 46610, 46612, 46614, 46617, 46619, 46621, 46623, 46625,
+    /* 2672..2687 */ 46628, 46630, 46632, 46634, 46636, 46639, 46641, 46643, 46645, 46648, 46650, 46652, 46654, 46656, 46659, 46661,
+    /* 2688..2703 */ 46663, 46665, 46667, 46670, 46672, 46674, 46676, 46678, 46680, 46683, 46685, 46687, 46689, 46691, 46694, 46696,
+    /* 2704..2719 */ 46698, 46700, 46702, 46705, 46707, 46709, 46711, 46713, 46715, 46718, 46720, 46722, 46724, 46726, 46729, 46731,
+    /* 2720..2735 */ 46733, 46735, 46737, 46739, 46742, 46744, 46746, 46748, 46750, 46752, 46755, 46757, 46759, 46761, 46763, 46765,
+    /* 2736..2751 */ 46768, 46770, 46772, 46774, 46776, 46778, 46780, 46783, 46785, 46787, 46789, 46791, 46793, 46796, 46798, 46800,
+    /* 2752..2767 */ 46802, 46804, 46806, 46808, 46811, 46813, 46815, 46817, 46819, 46821, 46823, 46826, 46828, 46830, 46832, 46834,
+    /* 2768..2783 */ 46836, 46838, 46841, 46843, 46845, 46847, 46849, 46851, 46853, 46855, 46858, 46860, 46862, 46864, 46866, 46868,
+    /* 2784..2799 */ 46870, 46872, 46875, 46877, 46879, 46881, 46883, 46885, 46887, 46889, 46891, 46894, 46896, 46898, 46900, 46902,
+    /* 2800..2815 */ 46904, 46906, 46908, 46910, 46913, 46915, 46917, 46919, 46921, 46923, 46925, 46927, 46929, 46932, 46934, 46936,
+    /* 2816..2831 */ 46938, 46940, 46942, 46944, 46946, 46948, 46950, 46953, 46955, 46957, 46959, 46961, 46963, 46965, 46967, 46969,
+    /* 2832..2847 */ 46971, 46973, 46975, 46978, 46980, 46982, 46984, 46986, 46988, 46990, 46992, 46994, 46996, 46998, 47000, 47003,
+    /* 2848..2863 */ 47005, 47007, 47009, 47011, 47013, 47015, 47017, 47019, 47021, 47023, 47025, 47027, 47029, 47032, 47034, 47036,
+    /* 2864..2879 */ 47038, 47040, 47042, 47044, 47046, 47048, 47050, 47052, 47054, 47056, 47058, 47060, 47062, 47064, 47067, 47069,
+    /* 2880..2895 */ 47071, 47073, 47075, 47077, 47079, 47081, 47083, 47085, 47087, 47089, 47091, 47093, 47095, 47097, 47099, 47101,
+    /* 2896..2911 */ 47103, 47105, 47107, 47109, 47112, 47114, 47116, 47118, 47120, 47122, 47124, 47126, 47128, 47130, 47132, 47134,
+    /* 2912..2927 */ 47136, 47138, 47140, 47142, 47144, 47146, 47148, 47150, 47152, 47154, 47156, 47158, 47160, 47162, 47164, 47166,
+    /* 2928..2943 */ 47168, 47170, 47172, 47174, 47176, 47178, 47180, 47182, 47184, 47186, 47188, 47190, 47192, 47194, 47196, 47199,
+    /* 2944..2959 */ 47201, 47203, 47205, 47207, 47209, 47211, 47213, 47215, 47217, 47219, 47221, 47223, 47225, 47227, 47229, 47231,
+    /* 2960..2975 */ 47233, 47235, 47237, 47239, 47241, 47243, 47245, 47246, 47248, 47250, 47252, 47254, 47256, 47258, 47260, 47262,
+    /* 2976..2991 */ 47264, 47266, 47268, 47270, 47272, 47274, 47276, 47278, 47280, 47282, 47284, 47286, 47288, 47290, 47292, 47294,
+    /* 2992..3007 */ 47296, 47298, 47300, 47302, 47304, 47306, 47308, 47310, 47312, 47314, 47316, 47318, 47320, 47322, 47324, 47326,
+    /* 3008..3023 */ 47328, 47330, 47332, 47333, 47335, 47337, 47339, 47341, 47343, 47345, 47347, 47349, 47351, 47353, 47355, 47357,
+    /* 3024..3039 */ 47359, 47361, 47363, 47365, 47367, 47369, 47371, 47373, 47375, 47377, 47378, 47380, 47382, 47384, 47386, 47388,
+    /* 3040..3055 */ 47390, 47392, 47394, 47396, 47398, 47400, 47402, 47404, 47406, 47408, 47410, 47411, 47413, 47415, 47417, 47419,
+    /* 3056..3071 */ 47421, 47423, 47425, 47427, 47429, 47431, 47433, 47435, 47437, 47439, 47440, 47442, 47444, 47446, 47448, 47450,
+    /* 3072..3087 */ 47452, 47454, 47456, 47458, 47460, 47462, 47464, 47465, 47467, 47469, 47471, 47473, 47475, 47477, 47479, 47481,
+    /* 3088..3103 */ 47483, 47485, 47487, 47488, 47490, 47492, 47494, 47496, 47498, 47500, 47502, 47504, 47506, 47508, 47509, 47511,
+    /* 3104..3119 */ 47513, 47515, 47517, 47519, 47521, 47523, 47525, 47527, 47528, 47530, 47532, 47534, 47536, 47538, 47540, 47542,
+    /* 3120..3135 */ 47544, 47546, 47547, 47549, 47551, 47553, 47555, 47557, 47559, 47561, 47563, 47564, 47566, 47568, 47570, 47572,
+    /* 3136..3151 */ 47574, 47576, 47578, 47580, 47581, 47583, 47585, 47587, 47589, 47591, 47593, 47595, 47596, 47598, 47600, 47602,
+    /* 3152..3167 */ 47604, 47606, 47608, 47610, 47611, 47613, 47615, 47617, 47619, 47621, 47623, 47625, 47626, 47628, 47630, 47632,
+    /* 3168..3183 */ 47634, 47636, 47638, 47639, 47641, 47643, 47645, 47647, 47649, 47651, 47652, 47654, 47656, 47658, 47660, 47662,
+    /* 3184..3199 */ 47664, 47665, 47667, 47669, 47671, 47673, 47675, 47677, 47678, 47680, 47682, 47684, 47686, 47688, 47690, 47691,
+    /* 3200..3215 */ 47693, 47695, 47697, 47699, 47701, 47702, 47704, 47706, 47708, 47710, 47712, 47714, 47715, 47717, 47719, 47721,
+    /* 3216..3231 */ 47723, 47725, 47726, 47728, 47730, 47732, 47734, 47736, 47737, 47739, 47741, 47743, 47745, 47747, 47748, 47750,
+    /* 3232..3247 */ 47752, 47754, 47756, 47758, 47759, 47761, 47763, 47765, 47767, 47768, 47770, 47772, 47774, 47776, 47778, 47779,
+    /* 3248..3263 */ 47781, 47783, 47785, 47787, 47788, 47790, 47792, 47794, 47796, 47798, 47799, 47801, 47803, 47805, 47807, 47808,
+    /* 3264..3279 */ 47810, 47812, 47814, 47816, 47817, 47819, 47821, 47823, 47825, 47827, 47828, 47830, 47832, 47834, 47836, 47837,
+    /* 3280..3295 */ 47839, 47841, 47843, 47845, 47846, 47848, 47850, 47852, 47854, 47855, 47857, 47859, 47861, 47863, 47864, 47866,
+    /* 3296..3311 */ 47868, 47870, 47871, 47873, 47875, 47877, 47879, 47880, 47882, 47884, 47886, 47888, 47889, 47891, 47893, 47895,
+    /* 3312..3327 */ 47897, 47898, 47900, 47902, 47904, 47905, 47907, 47909, 47911, 47913, 47914, 47916, 47918, 47920, 47921, 47923,
+    /* 3328..3343 */ 47925, 47927, 47929, 47930, 47932, 47934, 47936, 47937, 47939, 47941, 47943, 47945, 47946, 47948, 47950, 47952,
+    /* 3344..3359 */ 47953, 47955, 47957, 47959, 47960, 47962, 47964, 47966, 47967, 47969, 47971, 47973, 47975, 47976, 47978, 47980,
+    /* 3360..3375 */ 47982, 47983, 47985, 47987, 47989, 47990, 47992, 47994, 47996, 47997, 47999, 48001, 48003, 48004, 48006, 48008,
+    /* 3376..3391 */ 48010, 48011, 48013, 48015, 48017, 48018, 48020, 48022, 48024, 48025, 48027, 48029, 48031, 48032, 48034, 48036,
+    /* 3392..3407 */ 48038, 48039, 48041, 48043, 48045, 48046, 48048, 48050, 48051, 48053, 48055, 48057, 48058, 48060, 48062, 48064,
+    /* 3408..3423 */ 48065, 48067, 48069, 48071, 48072, 48074, 48076, 48077, 48079, 48081, 48083, 48084, 48086, 48088, 48090, 48091,
+    /* 3424..3439 */ 48093, 48095, 48096, 48098, 48100, 48102, 48103, 48105, 48107, 48109, 48110, 48112, 48114, 48115, 48117, 48119,
+    /* 3440..3455 */ 48121, 48122, 48124, 48126, 48127, 48129, 48131, 48133, 48134, 48136, 48138, 48139, 48141, 48143, 48145, 48146,
+    /* 3456..3471 */ 48148, 48150, 48151, 48153, 48155, 48157, 48158, 48160, 48162, 48163, 48165, 48167, 48169, 48170, 48172, 48174,
+    /* 3472..3487 */ 48175, 48177, 48179, 48180, 48182, 48184, 48186, 48187, 48189, 48191, 48192, 48194, 48196, 48197, 48199, 48201,
+    /* 3488..3503 */ 48202, 48204, 48206, 48208, 48209, 48211, 48213, 48214, 48216, 48218, 48219, 48221, 48223, 48224, 48226, 48228,
+    /* 3504..3519 */ 48230, 48231, 48233, 48235, 48236, 48238, 48240, 48241, 48243, 48245, 48246, 48248, 48250, 48251, 48253, 48255,
+    /* 3520..3535 */ 48256, 48258, 48260, 48261, 48263, 48265, 48267, 48268, 48270, 48272, 48273, 48275, 48277, 48278, 48280, 48282,
+    /* 3536..3551 */ 48283, 48285, 48287, 48288, 48290, 48292, 48293, 48295, 48297, 48298, 48300, 48302, 48303, 48305, 48307, 48308,
+    /* 3552..3567 */ 48310, 48312, 48313, 48315, 48317, 48318, 48320, 48322, 48323, 48325, 48327, 48328, 48330, 48332, 48333, 48335,
+    /* 3568..3583 */ 48336, 48338, 48340, 48341, 48343, 48345, 48346, 48348, 48350, 48351, 48353, 48355, 48356, 48358, 48360, 48361,
+    /* 3584..3599 */ 48363, 48365, 48366, 48368, 48370, 48371, 48373, 48374, 48376, 48378, 48379, 48381, 48383, 48384, 48386, 48388,
+    /* 3600..3615 */ 48389, 48391, 48393, 48394, 48396, 48397, 48399, 48401, 48402, 48404, 48406, 48407, 48409, 48411, 48412, 48414,
+    /* 3616..3631 */ 48415, 48417, 48419, 48420, 48422, 48424, 48425, 48427, 48429, 48430, 48432, 48433, 48435, 48437, 48438, 48440,
+    /* 3632..3647 */ 48442, 48443, 48445, 48446, 48448, 48450, 48451, 48453, 48455, 48456, 48458, 48459, 48461, 48463, 48464, 48466,
+    /* 3648..3663 */ 48468, 48469, 48471, 48472, 48474, 48476, 48477, 48479, 48480, 48482, 48484, 48485, 48487, 48489, 48490, 48492,
+    /* 3664..3679 */ 48493, 48495, 48497, 48498, 48500, 48501, 48503, 48505, 48506, 48508, 48509, 48511, 48513, 48514, 48516, 48518,
+    /* 3680..3695 */ 48519, 48521, 48522, 48524, 48526, 48527, 48529, 48530, 48532, 48534, 48535, 48537, 48538, 48540, 48542, 48543,
+    /* 3696..3711 */ 48545, 48546, 48548, 48550, 48551, 48553, 48554, 48556, 48558, 48559, 48561, 48562, 48564, 48566, 48567, 48569,
+    /* 3712..3727 */ 48570, 48572, 48573, 48575, 48577, 48578, 48580, 48581, 48583, 48585, 48586, 48588, 48589, 48591, 48593, 48594,
+    /* 3728..3743 */ 48596, 48597, 48599, 48600, 48602, 48604, 48605, 48607, 48608, 48610, 48612, 48613, 48615, 48616, 48618, 48619,
+    /* 3744..3759 */ 48621, 48623, 48624, 48626, 48627, 48629, 48630, 48632, 48634, 48635, 48637, 48638, 48640, 48641, 48643, 48645,
+    /* 3760..3775 */ 48646, 48648, 48649, 48651, 48652, 48654, 48656, 48657, 48659, 48660, 48662, 48663, 48665, 48667, 48668, 48670,
+    /* 3776..3791 */ 48671, 48673, 48674, 48676, 48678, 48679, 48681, 48682, 48684, 48685, 48687, 48688, 48690, 48692, 48693, 48695,
+    /* 3792..3807 */ 48696, 48698, 48699, 48701, 48703, 48704, 48706, 48707, 48709, 48710, 48712, 48713, 48715, 48717, 48718, 48720,
+    /* 3808..3823 */ 48721, 48723, 48724, 48726, 48727, 48729, 48730, 48732, 48734, 48735, 48737, 48738, 48740, 48741, 48743, 48744,
+    /* 3824..3839 */ 48746, 48747, 48749, 48751, 48752, 48754, 48755, 48757, 48758, 48760, 48761, 48763, 48764, 48766, 48768, 48769,
+    /* 3840..3855 */ 48771, 48772, 48774, 48775, 48777, 48778, 48780, 48781, 48783, 48784, 48786, 48788, 48789, 48791, 48792, 48794,
+    /* 3856..3871 */ 48795, 48797, 48798, 48800, 48801, 48803, 48804, 48806, 48807, 48809, 48810, 48812, 48814, 48815, 48817, 48818,
+    /* 3872..3887 */ 48820, 48821, 48823, 48824, 48826, 48827, 48829, 48830, 48832, 48833, 48835, 48836, 48838, 48839, 48841, 48843,
+    /* 3888..3903 */ 48844, 48846, 48847, 48849, 48850, 48852, 48853, 48855, 48856, 48858, 48859, 48861, 48862, 48864, 48865, 48867,
+    /* 3904..3919 */ 48868, 48870, 48871, 48873, 48874, 48876, 48877, 48879, 48880, 48882, 48883, 48885, 48886, 48888, 48889, 48891,
+    /* 3920..3935 */ 48892, 48894, 48895, 48897, 48898, 48900, 48902, 48903, 48905, 48906, 48908, 48909, 48911, 48912, 48914, 48915,
+    /* 3936..3951 */ 48917, 48918, 48920, 48921, 48923, 48924, 48926, 48927, 48929, 48930, 48932, 48933, 48935, 48936, 48938, 48939,
+    /* 3952..3967 */ 48941, 48942, 48944, 48945, 48946, 48948, 48949, 48951, 48952, 48954, 48955, 48957, 48958, 48960, 48961, 48963,
+    /* 3968..3983 */ 48964, 48966, 48967, 48969, 48970, 48972, 48973, 48975, 48976, 48978, 48979, 48981, 48982, 48984, 48985, 48987,
+    /* 3984..3999 */ 48988, 48990, 48991, 48993, 48994, 48996, 48997, 48999, 49000, 49002, 49003, 49004, 49006, 49007, 49009, 49010,
+    /* 4000..4015 */ 49012, 49013, 49015, 49016, 49018, 49019, 49021, 49022, 49024, 49025, 49027, 49028, 49030, 49031, 49032, 49034,
+    /* 4016..4031 */ 49035, 49037, 49038, 49040, 49041, 49043, 49044, 49046, 49047, 49049, 49050, 49052, 49053, 49055, 49056, 49057,
+    /* 4032..4047 */ 49059, 49060, 49062, 49063, 49065, 49066, 49068, 49069, 49071, 49072, 49074, 49075, 49076, 49078, 49079, 49081,
+    /* 4048..4063 */ 49082, 49084, 49085, 49087, 49088, 49090, 49091, 49093, 49094, 49095, 49097, 49098, 49100, 49101, 49103, 49104,
+    /* 4064..4079 */ 49106, 49107, 49109, 49110, 49111, 49113, 49114, 49116, 49117, 49119, 49120, 49122, 49123, 49125, 49126, 49127,
+    /* 4080..4095 */ 49129, 49130, 49132, 49133, 49135, 49136, 49138, 49139, 49140, 49142, 49143, 49145, 49146, 49148, 49149, 49151,
+    /* 4096..4096 */ 49152
+};
+
+static ULONG
+CopCalculateEntropyWithLog2Fixed(
+    _In_ ULONG Value
     )
 /*++
-Routine Description:
-    计算缓冲区的 Shannon 熵值，纯整数运算（无浮点依赖），结果 ×1000（0-8000）。
-    用于高熵内容预判（shellcode/加密载荷/加壳数据）。
-Arguments:
-    Buffer - 待分析缓冲。
-    Size   - 缓冲大小（字节）。
-Return Value:
-    熵值 ×1000，范围 [0, 8000]。
+    定点 log2（×4096）：Value ≤ 4096 直查 g_WkdEntropyLog2Table；
+    >4096 右移插值（每移 1 位 +4096）。调用方保证 Value >= 1。
 --*/
 {
-    PUCHAR data = (PUCHAR)Buffer;
-    ULONG byteCount[256] = { 0 };
-    ULONG entropy = 0;
-    ULONG log2N = 0;
-    ULONG tempN;
-    ULONG i;
+    ULONG shift = 0;
 
-    if (Buffer == NULL || Size == 0) {
+    if (Value <= WKD_ENTROPY_LOG2_TABLE_END) {
+        return g_WkdEntropyLog2Table[Value];
+    }
+
+    while (Value > WKD_ENTROPY_LOG2_TABLE_END) {
+        Value >>= 1;
+        shift++;
+    }
+
+    return g_WkdEntropyLog2Table[Value] + (shift * WKD_ENTROPY_LOG2_SCALE);
+}
+
+_Use_decl_annotations_
+ULONG
+CoCalculateEntropyFromFrequency(
+    _In_reads_(256) const ULONG *Frequency,
+    _In_ ULONG Total
+    )
+/*++
+    频次数组 → Shannon 熵 ×1000（0~8000）：
+      H = Σ p·log2(1/p)，p = f/N
+      定点实现：H×1000 = Σ f·(log2N − log2f)×4096·1000 / (N×4096)
+    需要自统计频次（如 Npm 的 ASCII 0-127 域）的场景直接走本函数。
+--*/
+{
+    ULONG log2N;
+    ULONG64 sumFixed = 0;
+    ULONG result;
+
+    if (!Frequency || Total == 0) {
         return 0;
     }
 
-    // 统计字节频率
-    for (i = 0; i < Size; i++) {
-        byteCount[data[i]]++;
-    }
+    log2N = CopCalculateEntropyWithLog2Fixed(Total);
 
-    // floor(log2(Size))
-    tempN = Size;
-    while (tempN > 1) {
-        log2N++;
-        tempN >>= 1;
-    }
-
-    // Shannon: H = -sum(p*log2(p))，整数近似
-    // 每项贡献 = Count * (log2(N) - log2(Count)) * 1000 / N
-    for (i = 0; i < 256; i++) {
-        ULONG count = byteCount[i];
-        ULONG log2C = 0;
-        ULONG tempC;
-
-        if (count == 0) {
-            continue;
-        }
-
-        // floor(log2(Count))
-        tempC = count;
-        while (tempC > 1) {
-            log2C++;
-            tempC >>= 1;
-        }
-
-        if (log2N > log2C) {
-            entropy += (ULONG)((ULONGLONG)count * (log2N - log2C) * 1000ULL / Size);
+    for (ULONG i = 0; i < 256; i++) {
+        ULONG frequency = Frequency[i];
+        if (frequency != 0) {
+            sumFixed +=
+                (ULONG64)(frequency *(log2N - CopCalculateEntropyWithLog2Fixed(frequency)));
         }
     }
 
-    // cap 8000（8 bit 最大熵 ×1000）
-    if (entropy > 8000) {
-        entropy = 8000;
+    /* H×1000 = sumFixed × 1000 / (Total × 4096)，cap 8000 */
+    result = (ULONG)((sumFixed * 1000ULL) /
+                     ((ULONG64)Total * WKD_ENTROPY_LOG2_SCALE));
+    return min(WKD_ENTROPY_MAX_X1000, result);
+}
+
+_Use_decl_annotations_
+ULONG
+CoCalculateEntropy(
+    _In_reads_bytes_(BufferSize) const PVOID Buffer,
+    _In_ SIZE_T BufferSize,
+    _In_ ULONG SymbolScope
+    )
+/*++
+    字节缓冲 → Shannon 熵 ×1000（0~8000）。统一熵计算入口：
+      - SymbolScope = 256：全符号统计（字节熵）
+      - SymbolScope = 128：仅统计值 <128 的字节（WCHAR 串高位恒零场景）
+    采样策略（长度/门限）由调用方负责，本函数只做频次统计 + 核心计算。
+--*/
+{
+    ULONG frequency[256] = { 0 };
+    PUCHAR data = (PUCHAR)Buffer;
+    ULONG total = 0;
+    SIZE_T i;
+
+    if (!Buffer || BufferSize == 0) {
+        return 0;
     }
 
-    return entropy;
+    if (SymbolScope == 128) {
+        for (i = 0; i < BufferSize; i++) {
+            if (data[i] < 128) {
+                frequency[data[i]]++;
+                total++;
+            }
+        }
+    } else {
+        for (i = 0; i < BufferSize; i++) {
+            frequency[data[i]]++;
+        }
+        total = min(BufferSize, MAXULONG);
+    }
+    return CoCalculateEntropyFromFrequency(frequency, total);
+}
+
+_Use_decl_annotations_
+ULONG
+CoEntropyX1000ToX100(
+    _In_ ULONG EntropyX1000
+    )
+{
+    /* 四舍五入：7500 → 750（阈值对齐现 FileSystem 生态 WKD_PWC_ENTROPY_HIGH_X100） */
+    return (EntropyX1000 + 5) / 10;
+}
+
+_Use_decl_annotations_
+ULONG
+WkdEntropyX1000ToPercent(
+    _In_ ULONG EntropyX1000
+    )
+{
+    /* 百分比 0~100：8000 → 100（对齐 Sdp/Msp 旧百分比语义） */
+    return (ULONG)(((ULONG64)EntropyX1000 * 100ULL + 4000ULL) / 8000ULL);
+}
+
+_Use_decl_annotations_
+ULONG
+WkdEntropyX1000ToQ16(
+    _In_ ULONG EntropyX1000
+    )
+{
+    /* 对齐 agent WKD_RANSOM_ENTROPY_Q16 = 7.5<<16：7500 → 491520 精确 */
+    return (ULONG)(((ULONG64)EntropyX1000 * 65536ULL) / 1000ULL);
+}
+
+_Use_decl_annotations_
+ULONG
+WkdEntropyX1000ToX1024(
+    _In_ ULONG EntropyX1000
+    )
+{
+    /* Npm 旧 ×1024 定点语义：4.2bit 阈值 4300 等价 x1000 = 4199.2 → 4199 */
+    return (ULONG)(((ULONG64)EntropyX1000 * 1024ULL + 500ULL) / 1000ULL);
 }
 
 //
@@ -1362,7 +1207,7 @@ UtGetNtoskrnlBase(
         L"ntkrpamp.exe"    // PAE + 多处理器
     };
     
-    for (ULONG i = 0; i < RTL_NUMBER_OF(kernelNames); i++) {
+    for (ULONG i = 0; i < ARRAYSIZE(kernelNames); i++) {
         base = UtGetKernelModuleBase(kernelNames[i]);
         if (base != NULL) {
             break;
@@ -1387,54 +1232,9 @@ UtGetNtoskrnlBase(
     return WkdNtoskrnlBase;
 }
 
-_Use_decl_annotations_
-NTSTATUS
-CoGetBasenameFromPath(
-    _In_ PCUNICODE_STRING Path,
-    _Out_ PUNICODE_STRING Basename
-    )
-/*++
-Routine Description:
-    从镜像路径提取 basename（最后一个分隔符之后的部分，零拷贝）。
-
-Arguments:
-    Path      - 镜像路径。
-    Basename  - 输出 basename（零拷贝视图，指向原缓冲）。
-
-Return Value:
-    TRUE 提取成功（Length > 0）。
---*/
-{
-    USHORT lastSlash = 0;
-    USHORT basenameLength;
-
-    if (!Path || !Path->Buffer || Path->Length == 0 ||
-        !Basename) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    /* 输入目录而非文件 */
-    if (Path->Buffer[Path->Length - 1 == L'\\']) {
-        return STATUS_NOT_FOUND;
-    }
-    RtlZeroMemory(Basename, sizeof(UNICODE_STRING));
-
-    for (ULONG i = 0; i < Path->Length / sizeof(WCHAR); i++) {
-        if (Path->Buffer[i] == L'\\') {
-            lastSlash = i + 1;
-        }
-    }
-
-    basenameLength = Path->Length - (lastSlash * sizeof(WCHAR));
-    if (basenameLength > 0) {
-        Basename->Buffer = &Path->Buffer[lastSlash];
-        Basename->Length = basenameLength;
-        Basename->MaximumLength = basenameLength + sizeof(WCHAR);
-        return STATUS_SUCCESS;
-    }
-    
-    /* 发生了未知错误??? */
-    return STATUS_UNSUCCESSFUL;
-}
+/* basename 提取已于 2026-09-23 迁移至 Common\FileUtils.c
+ * （CoGetBasenameFromPath——文件路径三件套 basename/dirname/extension
+ * 与查询家族同域收编，声明同步迁 Include\FileUtils.h）。 */
 
 /* ============================================================================
  * 内核代码安全读取

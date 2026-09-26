@@ -3,9 +3,10 @@
 #include "../Process/ProcessPairContext.h"
 #include "../Include/FileSystem.h"   /* 文件系统子系统对外公共头：FsBackupRollbackProcess（2026-09-13 重构） */
 #include "../Common/Utils.h"
-#include "../Common/Exempts/Exempts.h"
+#include "../Include/Exempts.h"
 #include "../Common/ExportParser.h"
 #include "../AccessControl/SelfProtectionEngine.h"   /* 自防护引擎（受控卸载 SpEngineUnloadPrepare）2026-09-03 恢复 */
+#include "../Include/AccessControl.h"         /* 受保护路径表公共头（agent 自注册 WkdFpRegisterSelfProcessPath，2026-10 头收口） */
 
 /**************************************************/
 /*              ALPC ��־λ����                    */
@@ -159,7 +160,7 @@ AlpcpParseRoutines(
     /* 交由 ExportParser 统一按名解析本子引擎的 ALPC 导出项表；
      * ALPC 全套函数均为服务必需，任一缺失即返回 STATUS_NOT_FOUND。 */
     status = ExportParserResolveExports(g_AlpcExportEntries,
-                                        RTL_NUMBER_OF(g_AlpcExportEntries),
+                                        ARRAYSIZE(g_AlpcExportEntries),
                                         NULL, NULL);
     if (!NT_SUCCESS(status)) {
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
@@ -765,7 +766,7 @@ AlpcpMessageDispatch(
                 "[WkDefender] ExemptsUpdate: version=%lu, op=%u, type=%u\n",
                 update->Version, update->BatchOp, update->RuleType);
 
-            /* 2026-08-10 �ָ���Common\Exempts �������룬���������·��ԭ */
+            /* 2026-08-10 �ָ���Exempts �������룬���������·��ԭ */
             /* Clear+Replace / Clear �� �����ȫ�����汾����ʱȫ�����ƣ� */
             if (update->BatchOp == 0 || update->BatchOp == 3) {
                 ExemptsClearExclusions(ExemptRule_Path);
@@ -884,6 +885,12 @@ AlpcpMessageDispatch(
 
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
             "[WkDefender] Received connection request from agent\n");
+
+        /* EDR 自保护自注册（2026-10）：受保护路径表改用绝对路径，agent 安装
+         * 目录在驱动加载期不可推导，借连接请求的 ClientId 解析其镜像绝对路径
+         * （内部校验文件名为 WkDefender@agent.exe/.dll）后入库。失败静默，
+         * 不影响连接受理。 */
+        WkdFpRegisterSelfProcessPath(RecvMsg->Header.ClientId.UniqueProcess);
 
         status = WkdAlpcAcceptConnectPort(
             &boundPort,

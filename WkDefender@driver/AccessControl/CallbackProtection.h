@@ -28,7 +28,7 @@
 
 #include <ntifs.h>
 #include "../Common/Constants.h"
-#include "../Common/Lookaside.h"
+#include "../Include/Common/Lookaside.h"   /* 2026-09-22 公共头提升至 Include 层级 */
 #include "../Common/PeriodicTimer.h"
 #include "SelfProtectionCompat.h"
 

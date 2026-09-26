@@ -48,6 +48,7 @@
 --*/
 
 #include "HeapSpray.h"
+#include "../Common/Utils.h"   /* 2026-09-23 修复：WkdAcquirePushLock* 封装（原缺失致 C4013） */
 // 【WkD 迁移说明】
 // 源文件（SS HeapSpray.c）此处原为：
 //   #include "../Utilities/MemoryUtils.h"
@@ -506,8 +507,7 @@ Arguments:
     //
     InitializeListHead(&contextsToFree);
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Detector->ProcessListLock);
+    WkdAcquirePushLockExclusive(&Detector->ProcessListLock);
 
     while (!IsListEmpty(&Detector->ProcessList)) {
         entry = RemoveHeadList(&Detector->ProcessList);
@@ -517,8 +517,7 @@ Arguments:
 
     Detector->ProcessCount = 0;
 
-    ExReleasePushLockExclusive(&Detector->ProcessListLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Detector->ProcessListLock);
 
     //
     // Destroy all process contexts
@@ -661,8 +660,7 @@ Return Value:
     //
     // Find and remove the process context
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Detector->ProcessListLock);
+    WkdAcquirePushLockExclusive(&Detector->ProcessListLock);
 
     for (entry = Detector->ProcessList.Flink;
          entry != &Detector->ProcessList;
@@ -678,8 +676,7 @@ Return Value:
         }
     }
 
-    ExReleasePushLockExclusive(&Detector->ProcessListLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Detector->ProcessListLock);
 
     if (found) {
         //
@@ -879,8 +876,7 @@ Return Value:
     //
     // Add to allocation list and compute spray state under a single lock hold
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&context->AllocationLock);
+    WkdAcquirePushLockExclusive(&context->AllocationLock);
 
     InsertTailList(&context->AllocationList, &record->ListEntry);
     context->AllocationCount++;
@@ -918,8 +914,7 @@ Return Value:
     RtlCopyMemory(localPattern, record->PatternSample, HS_PATTERN_SAMPLE_SIZE);
     localRepetitionScore = record->RepetitionScore;
 
-    ExReleasePushLockExclusive(&context->AllocationLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&context->AllocationLock);
 
     //
     // Update statistics
@@ -1081,8 +1076,7 @@ Return Value:
     //
     // Find and remove the allocation record
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&context->AllocationLock);
+    WkdAcquirePushLockExclusive(&context->AllocationLock);
 
     for (entry = context->AllocationList.Flink;
          entry != &context->AllocationList;
@@ -1109,8 +1103,7 @@ Return Value:
         }
     }
 
-    ExReleasePushLockExclusive(&context->AllocationLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&context->AllocationLock);
 
     if (found && record != NULL) {
         HspFreeRecord(Detector, record);
@@ -1213,8 +1206,7 @@ Return Value:
     //
     // Analyze all allocations under push lock (no IRQL raise, safe for O(N))
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&context->AllocationLock);
+    WkdAcquirePushLockShared(&context->AllocationLock);
 
     for (entry = context->AllocationList.Flink;
          entry != &context->AllocationList;
@@ -1302,8 +1294,7 @@ Return Value:
         }
     }
 
-    ExReleasePushLockShared(&context->AllocationLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&context->AllocationLock);
 
     //
     // Calculate confidence score
@@ -1502,8 +1493,7 @@ HsRegisterCallback(
 
     detectorInternal = CONTAINING_RECORD(Detector, HS_DETECTOR_INTERNAL, Detector);
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&detectorInternal->CallbackLock);
+    WkdAcquirePushLockExclusive(&detectorInternal->CallbackLock);
 
     for (i = 0; i < HS_MAX_CALLBACKS; i++) {
         if (!detectorInternal->Callbacks[i].Active) {
@@ -1516,8 +1506,7 @@ HsRegisterCallback(
         }
     }
 
-    ExReleasePushLockExclusive(&detectorInternal->CallbackLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&detectorInternal->CallbackLock);
 
     return registered ? STATUS_SUCCESS : STATUS_QUOTA_EXCEEDED;
 }
@@ -1541,8 +1530,7 @@ HsUnregisterCallback(
 
     detectorInternal = CONTAINING_RECORD(Detector, HS_DETECTOR_INTERNAL, Detector);
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&detectorInternal->CallbackLock);
+    WkdAcquirePushLockExclusive(&detectorInternal->CallbackLock);
 
     for (i = 0; i < HS_MAX_CALLBACKS; i++) {
         if (detectorInternal->Callbacks[i].Active &&
@@ -1555,8 +1543,7 @@ HsUnregisterCallback(
         }
     }
 
-    ExReleasePushLockExclusive(&detectorInternal->CallbackLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&detectorInternal->CallbackLock);
 }
 
 
@@ -1639,8 +1626,7 @@ Routine Description:
     //
     // Search existing contexts under shared lock
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Detector->ProcessListLock);
+    WkdAcquirePushLockShared(&Detector->ProcessListLock);
 
     for (entry = Detector->ProcessList.Flink;
          entry != &Detector->ProcessList;
@@ -1650,14 +1636,12 @@ Routine Description:
 
         if (existingContext->ProcessId == ProcessId) {
             HspReferenceProcessContext(existingContext);
-            ExReleasePushLockShared(&Detector->ProcessListLock);
-            KeLeaveCriticalRegion();
+            WkdReleasePushLockShared(&Detector->ProcessListLock);
             return existingContext;
         }
     }
 
-    ExReleasePushLockShared(&Detector->ProcessListLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Detector->ProcessListLock);
 
     //
     // Not found, create if requested
@@ -1729,8 +1713,7 @@ Routine Description:
     // Another thread may have created this context between our shared
     // lock release and now.
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Detector->ProcessListLock);
+    WkdAcquirePushLockExclusive(&Detector->ProcessListLock);
 
     for (entry = Detector->ProcessList.Flink;
          entry != &Detector->ProcessList;
@@ -1743,8 +1726,7 @@ Routine Description:
             // Another thread created it â€” use theirs, discard ours
             //
             HspReferenceProcessContext(existingContext);
-            ExReleasePushLockExclusive(&Detector->ProcessListLock);
-            KeLeaveCriticalRegion();
+            WkdReleasePushLockExclusive(&Detector->ProcessListLock);
 
             //
             // Clean up our unused context
@@ -1764,8 +1746,7 @@ Routine Description:
     InterlockedIncrement(&Detector->ProcessCount);
     InterlockedIncrement64(&Detector->Stats.ProcessesMonitored);
 
-    ExReleasePushLockExclusive(&Detector->ProcessListLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Detector->ProcessListLock);
 
     return context;
 }
@@ -1824,8 +1805,7 @@ Routine Description:
     //
     // Collect all allocation records under push lock
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Context->AllocationLock);
+    WkdAcquirePushLockExclusive(&Context->AllocationLock);
 
     while (!IsListEmpty(&Context->AllocationList)) {
         entry = RemoveHeadList(&Context->AllocationList);
@@ -1834,8 +1814,7 @@ Routine Description:
 
     Context->AllocationCount = 0;
 
-    ExReleasePushLockExclusive(&Context->AllocationLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Context->AllocationLock);
 
     //
     // Free all records
@@ -1871,8 +1850,7 @@ HspAllocateRecord(
     PHS_ALLOCATION_RECORD record = NULL;
     PLIST_ENTRY entry;
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Detector->AllocationPool.Lock);
+    WkdAcquirePushLockExclusive(&Detector->AllocationPool.Lock);
 
     if (!IsListEmpty(&Detector->AllocationPool.FreeList)) {
         entry = RemoveHeadList(&Detector->AllocationPool.FreeList);
@@ -1880,8 +1858,7 @@ HspAllocateRecord(
         Detector->AllocationPool.FreeCount--;
     }
 
-    ExReleasePushLockExclusive(&Detector->AllocationPool.Lock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Detector->AllocationPool.Lock);
 
     if (record != NULL) {
         RtlZeroMemory(record, sizeof(HS_ALLOCATION_RECORD));
@@ -1901,14 +1878,12 @@ HspFreeRecord(
     _Inout_ PHS_ALLOCATION_RECORD Record
     )
 {
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Detector->AllocationPool.Lock);
+    WkdAcquirePushLockExclusive(&Detector->AllocationPool.Lock);
 
     InsertTailList(&Detector->AllocationPool.FreeList, &Record->ListEntry);
     Detector->AllocationPool.FreeCount++;
 
-    ExReleasePushLockExclusive(&Detector->AllocationPool.Lock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Detector->AllocationPool.Lock);
 }
 
 
@@ -2304,8 +2279,7 @@ Routine Description:
     windowStart.QuadPart = CurrentTime->QuadPart -
                            ((LONGLONG)Detector->Config.AllocationWindowMs * 10000LL);
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Context->AllocationLock);
+    WkdAcquirePushLockExclusive(&Context->AllocationLock);
 
     //
     // Find and remove old allocations
@@ -2357,8 +2331,7 @@ Routine Description:
         InterlockedExchange(&Context->SprayScore, 0);
     }
 
-    ExReleasePushLockExclusive(&Context->AllocationLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Context->AllocationLock);
 
     //
     // Free collected records
@@ -2397,8 +2370,7 @@ Routine Description:
     //
     // Snapshot active callbacks under shared lock
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&DetectorInternal->CallbackLock);
+    WkdAcquirePushLockShared(&DetectorInternal->CallbackLock);
 
     for (i = 0; i < HS_MAX_CALLBACKS; i++) {
         if (DetectorInternal->Callbacks[i].Active &&
@@ -2410,8 +2382,7 @@ Routine Description:
         }
     }
 
-    ExReleasePushLockShared(&DetectorInternal->CallbackLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&DetectorInternal->CallbackLock);
 
     //
     // Invoke callbacks outside the lock

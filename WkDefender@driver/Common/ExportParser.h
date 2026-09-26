@@ -32,6 +32,12 @@
 
 #pragma once
 
+/* 匿名 union/struct（PS_PROTECTION 等，内核代码惯例，wdm.h 同款写法）
+ * 在 /WX 工具集默认（WindowsKernelModeDriver10.0）下 C4201 会升级为
+ * C2220 错误，此处局部抑制，范围止于本头文件（2026-10 清理）。 */
+#pragma warning(push)
+#pragma warning(disable:4201)
+
 #include <ntifs.h>
 #include <ntimage.h>    /* SE_SIGNING_LEVEL / PSE_SIGNING_LEVEL */
 
@@ -464,3 +470,5 @@ ExportParserResolveExports(
 #ifdef __cplusplus
 }
 #endif
+
+#pragma warning(pop)   /* 与头部 push 配对（C4201 抑制范围止于本头） */

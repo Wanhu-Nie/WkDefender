@@ -1,18 +1,27 @@
 ﻿/*++
-    Common/Lookaside.h - 通用类型安全 Lookaside 池封装（分页 / 非分页）
+    Include/Common/Lookaside.h - 通用类型安全 Lookaside 池公共头（分页 / 非分页）
 
     Purpose:
+        全项目 Lookaside 池唯一公共契约头（2026-09-22 自 Common\Lookaside.h
+        提升至 Include 层级，对齐 Include\Exempts.h / Include\FileSystem.h
+        的「实现居模块目录、契约住公共头」分层范式）。
+
         消除 NPAGED_LOOKASIDE_LIST / PAGED_LOOKASIDE_LIST
         初始化/分配/释放的样板代码，提供编译期类型安全和统一的生命周期管理。
-        所有 SelfProtection 及其它模块的固定大小对象池化均通过此层完成。
+        所有模块的固定大小对象池化均通过此层完成。
 
     Design:
         WKD_LOOKASIDE 是薄封装层，持有 NPAGED_LOOKASIDE_LIST 或
         PAGED_LOOKASIDE_LIST（union）+ 类型/元数据。
         WKD_LOOKASIDE_DECLARE 宏为指定类型生成类型安全的分配/释放函数。
 
+        分配/释放统一经 ExportParser 特征码解析的 lookaside 函数指针
+        （pfnExAllocateFromNPagedLookasideList 等），不直接链入 IAT——
+       规避内核 lookaside 导出的 EDR 免疫面（对齐项目自保护策略）；
+        未解析成功时回退 ExAllocatePoolWithTag（等价语义，仅无缓存复用）。
+
         内存类型由 CoInitializeLookaside 的 Type 参数决定（depth 固定为 0 =
-        系统默认），分配标志自动推导：
+        系统默认动态调优，不暴露缓存深度参数），分配标志自动推导：
           - WkdLookasideNonPaged：非分页，分配标志 = POOL_RAISE_IF_ALLOCATION_FAILURE | POOL_NX_ALLOCATION
           - WkdLookasidePaged   ：分页，   分配标志 = POOL_RAISE_IF_ALLOCATION_FAILURE
 
@@ -20,21 +29,23 @@
           - 分页 lookaside 的分配/释放只能在 PASSIVE_LEVEL / APC_LEVEL；
           - 非分页 lookaside 的分配/释放可在 <= DISPATCH_LEVEL 使用。
 
+        注意零化契约：CoAllocateLookaside 经 lookaside 快路径分配
+        **不保证零化**，调用方对安全敏感字段（链表/签名/指针）必须显式
+        RtlZeroMemory 或全字段初始化（各模块分配点已有此类处理）。
+
     Usage:
-        // 1. 声明（在模块头文件中）
-        WKD_LOOKASIDE_DECLARE(MyEntryLookaside, MY_ENTRY);
+        // 1. 初始化（PASSIVE_LEVEL）— 指定内存类型
+        CoInitializeLookaside(&g_MyLookaside, sizeof(MY_ENTRY), PoolTag_MyE, WkdLookasideNonPaged);
 
-        // 2. 初始化（PASSIVE_LEVEL）— 指定内存类型
-        CoInitializeLookaside(&g_MyEntryLookaside, sizeof(MY_ENTRY), PoolTag_MyE, WkdLookasideNonPaged);
+        // 2. 分配（非分页：<= DISPATCH_LEVEL；分页：<= APC_LEVEL）
+        PMY_ENTRY p = (PMY_ENTRY)CoAllocateLookaside(&g_MyLookaside);
+        RtlZeroMemory(p, sizeof(MY_ENTRY));   // lookaside 快路径不保证零化
 
-        // 3. 分配（非分页：<= DISPATCH_LEVEL；分页：<= APC_LEVEL）
-        PMY_ENTRY p = MyEntryLookasideAllocate(&g_MyEntryLookaside);
+        // 3. 释放（IRQL 约束同分配）
+        WkdLookasideFree(&g_MyLookaside, p);
 
-        // 4. 释放（IRQL 约束同分配）
-        MyEntryLookasideFree(&g_MyEntryLookaside, p);
-
-        // 5. 销毁（PASSIVE_LEVEL）
-        CoDeleteLookaside(&g_MyEntryLookaside);
+        // 4. 销毁（PASSIVE_LEVEL）
+        CoDeleteLookaside(&g_MyLookaside);
 
     Copyright (c) WkDefender Team
 --*/
@@ -91,7 +102,7 @@ typedef struct DECLSPEC_ALIGN(16) _WKD_LOOKASIDE {
 } WKD_LOOKASIDE, *PWKD_LOOKASIDE;
 
 /* ============================================================================
- * 基础 API
+ * 公共 API
  * ============================================================================ */
 
 //
@@ -101,7 +112,7 @@ typedef struct DECLSPEC_ALIGN(16) _WKD_LOOKASIDE {
 // PoolTag:     四字符池标签
 // Type:        内存类型（分页 / 非分页），决定底层池类型与分配标志
 //
-// 内部将 depth 固定为 0（系统默认），不再暴露缓存深度参数。
+// 内部将 depth 固定为 0（系统默认动态调优），不再暴露缓存深度参数。
 //
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
@@ -126,8 +137,9 @@ CoDeleteLookaside(
 //
 // 分配元素
 // 非分页: <= DISPATCH_LEVEL；分页: <= APC_LEVEL。
-// 返回 NULL 表示分配失败（池耗尽或 Lookaside 深度已满）。
-// 返回的指针内容已清零（ExAllocatePoolZero 行为）。
+// 返回 NULL 表示分配失败（池耗尽或系统分配失败）。
+// 注意：返回的指针内容**不保证零化**（lookaside 快路径复用块），
+// 安全敏感字段须调用方显式清零/初始化。
 //
 _IRQL_requires_max_(DISPATCH_LEVEL)
 _Must_inspect_result_
@@ -150,37 +162,19 @@ WkdLookasideFree(
     _In_ _Post_invalid_ PVOID Element
     );
 
-//
-// 获取当前已分配计数（无锁快照，诊断/统计用）
-//
-_IRQL_requires_max_(APC_LEVEL)
-LONG
-WkdLookasideGetActiveAllocated(
-    _In_ const PWKD_LOOKASIDE Lookaside
-    );
-
-//
-// 重置统计计数器（仅重置 TotalAllocated/PeakAllocated，不重置 ActiveAllocated）
-//
-_IRQL_requires_(PASSIVE_LEVEL)
-VOID
-WkdLookasideResetStats(
-    _Inout_ PWKD_LOOKASIDE Lookaside
-    );
-
 /* ============================================================================
  * 类型安全宏封装
  *
  * 用法示例（在 .h 中声明，在 .c 中使用）：
  *
  *   // 头文件中声明
- *   WKD_LOOKASIDE_DECLARE(WkdCpEntryLookaside, WKD_CALLBACK_ENTRY);
+ *   WKD_LOOKASIDE_DECLARE(WkdCpLookaside, WKD_CALLBACK_ENTRY);
  *
  *   // 源文件中分配
- *   PWKD_CALLBACK_ENTRY entry = WkdCpEntryLookasideAllocate(&g_EntryLookaside);
+ *   PWKD_CALLBACK_ENTRY entry = WkdCpLookasideAllocate(&g_Lookaside);
  *
  *   // 源文件中释放
- *   WkdCpEntryLookasideFree(&g_EntryLookaside, entry);
+ *   WkdCpLookasideFree(&g_Lookaside, entry);
  * ============================================================================ */
 
 #define WKD_LOOKASIDE_DECLARE(LookasideName, ElementType)                     \

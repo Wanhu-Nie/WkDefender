@@ -23,8 +23,15 @@
 
 #pragma once
 
+/* 匿名 union/struct（模块标志位/镜像属性，内核代码惯例）在 /WX 工具集
+ * 默认下 C4201 会升级为 C2220 错误，此处局部抑制，范围止于本头文件
+ * （2026-10 清理）。 */
+#pragma warning(push)
+#pragma warning(disable:4201)
+
 #include <ntifs.h>
 #include <ntddk.h>
+#include <fltKernel.h>   /* PFLT_INSTANCE（WKD_MODULE::Instance / PsFindOrCreateModule）——头文件自包含，勿依赖调用方先行包含 */
 #include "../Common/DynamicArray.h"
 #include "../Common/HashMap.h"
 
@@ -146,9 +153,20 @@ typedef struct _WKD_MODULE {
 
     WKD_IMAGE_TYPE      ImageType;
 
-    /* === 身份（防 TOCTOU：同路径文件被替换后重载） === */
-    SIZE_T              ImageSize;       // 首见映射大小（Identity，与 IMAGE_INFO.ImageSize 同源）
-    LARGE_INTEGER       LastWriteTime;   // 文件末写时间（本轮 0，预留扩展）
+    /* === 身份（防 TOCTOU：同路径文件被替换后重载） ===
+     * 2026-10 身份原语升级：表 key 仍为归一化路径（已含卷前缀 → 同路径必同卷，
+     * FileId 跨卷碰撞无意义），路径命中后以 FileId + LastWriteTime 判身份：
+     *   - FileId（FILE_INTERNAL_INFORMATION.IndexNumber，64 位含 MFT 世代序号）：
+     *     封死「删除重建同路径同大小文件」（ImageSize 身份可被同尺寸替换绕过）；
+     *   - LastWriteTime：封死「in-place 覆写」（FILE_OVERWRITE 不换 MFT 记录，
+     *     FileId 不变，靠末写时间识别内容篡改）；
+     *   - ImageSize 退出身份，降为视图属性（地址范围判定/线格式/解析边界用），
+     *     空壳建卡（PreAcquireSection 镜像未映射）时为 0，由后续补全接管。 */
+    PFLT_INSTANCE       Instance;
+    ULONG               VolumeSerialNumber;
+    ULONG64             FileId;          // 文件内部 ID（0 = 查询失败哨兵 → 身份判定降级回 ImageSize 比对）
+    LARGE_INTEGER       LastWriteTime;   // 文件末写时间（0 = 查询失败）
+    SIZE_T              ImageSize;       // 【属性】首见映射大小（与 IMAGE_INFO.ImageSize 同源；空壳建卡为 0）
 
     /* === 路径（嵌入式 UNICODE_STRING + 尾随缓冲，一次分配；= 表 key） === */
     PUNICODE_STRING      ImagePath;
@@ -213,11 +231,11 @@ typedef struct _WKD_MODULE_CONTEXT {
 extern WKD_HASH_MAP g_WkdModuleTable;
 
 //
-// 初始化全局模块表（DriverEntry，须在 CbInitializeImageNotify 之前）
+// 初始化全局模块表（DriverEntry，须在 CbInitializeImageNotification 之前）
 //
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
-MtInitialize(
+PsInitializeMoudleTracker(
     VOID
     );
 
@@ -233,10 +251,31 @@ MtCleanup(
     );
 
 _IRQL_requires_(PASSIVE_LEVEL)
+//
+// 查重或创建全局模块对象（两阶段：路径 key 查重 → 锁外解析 + 回表 try-insert）。
+// 2026-10 扩展：
+//   - ImageInfo 可空（PreAcquireSection 引入：镜像未映射、无 ImageBase，
+//     空壳建卡——身份字段 + ImageType 路径推断，PE 事实留白）；
+//   - FileObject 可空（空壳/LoadImage 均经 CoQueryFileIdentity 查
+//     FileId + LastWriteTime 建立强身份，0 哨兵时降级回 ImageSize 比对）；
+//   - Instance 可空（2026-10 透传：section 映射路径 FltMgr 在手 → 身份
+//     查询走 FltQueryInformationFile 原生通道；LoadImage 无 FltMgr 上下文
+//     → NULL 降级 IoQueryFileInformation，两路语义一致）；
+//   - 身份不匹配或空壳补全 → 表替换语义（摘旧 key 插新对象，旧对象随
+//     per-process 视图引用归零自然回收）。
+// 2026-10 签名简化：Instance/FileObject 双参合并为 FltObjects 载体
+//   （PCFLT_RELATED_OBJECTS，对齐 CopCheckFileIntegrality 载体风格）——
+//   函数族仅消费 Instance/FileObject 两字段，其余字段调用方置 NULL；
+//   LoadImage 路径（无 FltMgr 上下文）整包传 NULL 即原 Instance/FileObject
+//   双 NULL 语义，参数两两配对由载体天然保证（无双参错位隐患）。
+//
+_IRQL_requires_(PASSIVE_LEVEL)
+_Must_inspect_result_
 NTSTATUS
 PsFindOrCreateModule(
     _In_ PCUNICODE_STRING ImagePath,
-    _In_ const PIMAGE_INFO ImageInfo,
+    _In_opt_ const PIMAGE_INFO ImageInfo,
+    _In_opt_ const PCFLT_RELATED_OBJECTS FltObjects,
     _Out_ PWKD_MODULE* Module,
     _Out_opt_ PBOOLEAN Existing
     );
@@ -320,3 +359,5 @@ PsLookupWkdModuleContainingAddress(
     _In_ PVOID Address,
     _Outptr_ PWKD_MODULE_INSTANCE* Instance
     );
+
+#pragma warning(pop)   /* 与头部 push 配对（C4201 抑制范围止于本头） */

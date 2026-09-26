@@ -16,6 +16,7 @@
 #include "../Include/Process/WkdProcess.h" /* PsGetMainModuleImageBase（主模块基址查询声明，2026-09-13） */
 #include "../Common/PeParser.h"
 #include "../Common/Utils.h"
+#include "../Include/FileUtils.h"   /* CoQueryFileIdentity 文件身份/卷信息统一查询（2026-10 收敛自 PspQueryModuleIdentity） */
 #include <ntstrsafe.h>
 
 WKD_HASH_MAP g_WkdModuleTable;
@@ -24,53 +25,72 @@ WKD_HASH_MAP g_WkdModuleTable;
 /*              WKD_MODULE 内部辅助                 */
 /**************************************************/
 
+//
+// 扩展名 → 镜像类型 映射表（PspDetermineImageType 专用；2026-09-26
+// wcscmp → RtlInitUnicodeString + RtlEqualUnicodeString 改造收编）。
+// Ext 为不含点纯后缀（对齐 CoGetExtensionFromPath 零拷贝视图输出语义）。
+//
+static const struct {
+    PCWSTR         Ext;
+    WKD_IMAGE_TYPE Type;
+} PspImageTypeExtTable[] = {
+    { L"dll", WkdImageType_Dll },   /* 动态链接库 */
+    { L"exe", WkdImageType_Exe },   /* 可执行程序 */
+    /* .sys 主判定在 SystemModeImage 位（PspDetermineImageType 先行返回），
+     * 此处为无 ImageInfo 上下文（空壳建卡）时的路径推断兜底 */
+    { L"sys", WkdImageType_Sys },
+    /* 旧版驱动：主要用于 Windows 9x / NT 4.0 时代的遗留驱动或特定设备驱动程序（如旧的打印机驱动、显示驱动） */
+    { L"drv", WkdImageType_Drv },
+    /* OLE 控件：本质上是特殊的 .dll，属于 ActiveX/COM 组件，通常用于 UI 界面嵌入（如浏览器插件）或提供特定功能接口。*/
+    { L"ocx", WkdImageType_Ocx },
+    /* 控制面板项：本质上是导出了特定函数（如 CPlApplet）的 .dll。双击它时，控制面板 (control.exe) 会加载该文件并调用对应函数，用于显示和配置系统设置（如鼠标、网络属性）。*/
+    { L"cpl", WkdImageType_Cpl },
+    /* 屏幕保护程序：本质上是导出了特定函数（如 ScreenSaverProc）的 .exe。系统会根据其扩展名将其识别为屏保，在空闲时运行或执行预览。*/
+    { L"scr", WkdImageType_Scr },
+    /* EFI应用程序：虽然它也基于 PE（可移植可执行文件）格式，但它不运行在 Windows 操作系统内核中，而是运行在主板固件启动阶段（操作系统加载之前）。它负责硬件初始化、引导管理（如 bootmgfw.efi），是 Windows 启动过程的第一道关卡。*/
+    { L"efi", WkdImageType_Efi },
+};
+
 static
 WKD_IMAGE_TYPE
 PspDetermineImageType(
     _In_ PCUNICODE_STRING ImagePath,
-    _In_opt_ PIMAGE_INFO ImageInfo
+    _In_opt_ const PIMAGE_INFO ImageInfo
 )
 {
+    NTSTATUS status;
+    UNICODE_STRING ext;
     WKD_IMAGE_TYPE type = WkdImageType_Unknown;
+
+    if (!CoCheckUnicodeStringValidity(ImagePath)) {
+        return WkdImageType_Unknown;
+    }
 
     if (ImageInfo && ImageInfo->SystemModeImage) {
         return WkdImageType_Sys;
     }
 
-    if (!ImagePath || !ImagePath->Buffer || ImagePath->Length == 0) {
-        return WkdImageType_Unknown;
-    }
+    status = CoGetExtensionFromPath(ImagePath, &ext);
+    if (!NT_SUCCESS(status)) return WkdImageType_Unknown;
 
-    /* 提取扩展名并匹配 */
-    {
-        ULONG length = ImagePath->Length / sizeof(WCHAR);
-        PCWSTR buffer = ImagePath->Buffer;
+    /*
+     * 扩展名 → 镜像类型 判定（2026-09-26 改造：wcscmp → RtlInitUnicodeString
+     * + RtlEqualUnicodeString）：
+     *   - CaseInsensitive=TRUE 对齐 Win32 文件系统语义——扩展名大小写
+     *     不敏感（原 wcscmp 严格匹配，且 ext 为 UNICODE_STRING 被当
+     *     PCWSTR 传参属类型错误；PreAcquireSection 通道传入 FltMgr
+     *     normalized 路径（非小写）时大写后缀（.DLL/.EXE）恒失配 →
+     *     类型退化 Unknown，顺带修复）；
+     *   - ext 为 CoGetExtensionFromPath 零拷贝视图（指向 ImagePath 缓冲区
+     *     内部），RtlEqualUnicodeString 只读比较安全，无需释放。
+     */
+    for (ULONG i = 0; i < ARRAYSIZE(PspImageTypeExtTable); i++) {
+        UNICODE_STRING ext2;
 
-        for (ULONG i = length; i > 0; i--) {
-            if (buffer[i - 1] == L'.') {
-                /* 扩展长度 */
-                ULONG extLen = length - (i - 1);
-
-                if (extLen == 4) {
-                    WCHAR ext[5] = { 0 };
-                    RtlCopyMemory(ext, &buffer[i - 1], 4 * sizeof(WCHAR));
-
-                    if (wcscmp(ext, L".dll") == 0)      type = WkdImageType_Dll;
-                    else if (wcscmp(ext, L".exe") == 0) type = WkdImageType_Exe;
-                    else if (wcscmp(ext, L".sys") == 0) type = WkdImageType_Sys;
-                    /* 旧版驱动：主要用于 Windows 9x / NT 4.0 时代的遗留驱动或特定设备驱动程序（如旧的打印机驱动、显示驱动） */
-                    else if (wcscmp(ext, L".drv") == 0) type = WkdImageType_Drv;
-                    /* OLE 控件：本质上是特殊的 .dll，属于 ActiveX/COM 组件，通常用于 UI 界面嵌入（如浏览器插件）或提供特定功能接口。*/
-                    else if (wcscmp(ext, L".ocx") == 0) type = WkdImageType_Ocx;
-                    /* 控制面板项：本质上是导出了特定函数（如 CPlApplet）的 .dll。双击它时，控制面板 (control.exe) 会加载该文件并调用对应函数，用于显示和配置系统设置（如鼠标、网络属性）。*/
-                    else if (wcscmp(ext, L".cpl") == 0) type = WkdImageType_Cpl;
-                    /* 屏幕保护程序：本质上是导出了特定函数（如 ScreenSaverProc）的 .exe。系统会根据其扩展名将其识别为屏保，在空闲时运行或执行预览。*/
-                    else if (wcscmp(ext, L".scr") == 0) type = WkdImageType_Scr;
-                    /* EFI应用程序：虽然它也基于 PE（可移植可执行文件）格式，但它不运行在 Windows 操作系统内核中，而是运行在主板固件启动阶段（操作系统加载之前）。它负责硬件初始化、引导管理（如 bootmgfw.efi），是 Windows 启动过程的第一道关卡。*/
-                    else if (wcscmp(ext, L".efi") == 0) type = WkdImageType_Efi;
-                }
-                break;
-            }
+        RtlInitUnicodeString(&ext2, PspImageTypeExtTable[i].Ext);
+        if (RtlEqualUnicodeString(&ext, &ext2, TRUE)) {
+            type = PspImageTypeExtTable[i].Type;
+            break;
         }
     }
 
@@ -120,67 +140,70 @@ PspAnalyzeImageProperties(
     return STATUS_SUCCESS;
 }
 
+// 文件身份查询已收敛至 Common\FileUtils 的 CoQueryFileIdentity
+// （2026-10：原 PspQueryModuleIdentity 删除，FileId + LastWriteTime 双查
+// 走统一查询助手——裸 FileObject 路径 IoQueryFileInformation 通道）。
+
 //
 // 分配全局镜像对象（结构体 + 路径尾随缓冲一次分配，非分页池）
+// 2026-10 扩展：ImageInfo 可空（PreAcquireSection 空壳建卡——身份字段
+// + ImageType 路径推断，PE 事实留白待 LoadImage 替换补全）；FltObjects
+// 可空（LoadImage 无 FltMgr 上下文），非空时取 Instance/FileObject
+// 直传身份查询（CoQueryFileIdentity 双通道语义不变）。
 //
 static
 NTSTATUS
 PspCreateModule(
     _In_ PCUNICODE_STRING ImagePath,
-    _In_ const PIMAGE_INFO ImageInfo,
+    _In_opt_ const PIMAGE_INFO ImageInfo,
+    _In_opt_ const PCFLT_RELATED_OBJECTS FltObjects,
     _Out_ PWKD_MODULE* Module
     )
 {
     NTSTATUS status;
     PWKD_MODULE module;
-    PUNICODE_STRING copiedImagePath;
+    PUNICODE_STRING normalizedPath;
+    WKD_FILE_IDENTITY fileInfo;
 
-    if (!CoCheckUnicodeStringValidity(ImagePath) ||
-        !ImageInfo || !Module) {
+    if (!CoCheckUnicodeStringValidity(ImagePath) || !Module ||
+        !((ULONG_PTR)ImageInfo ^ (ULONG_PTR)FltObjects)) {
         return STATUS_INVALID_PARAMETER;
     }
+    *Module = NULL;
 
     module = (PWKD_MODULE)ExAllocatePool2(
         POOL_FLAG_NON_PAGED, sizeof(WKD_MODULE), WKD_MT_MODULE_TAG);
-    if (module == NULL) return STATUS_NO_MEMORY;
+    if (!module) return STATUS_NO_MEMORY;
     RtlZeroMemory(module, sizeof(WKD_MODULE));
 
     module->RefCount = 1;   /* 创建者引用 */
-    module->ImageSize = ImageInfo->ImageSize;
-    /* ImageProperties：全零（位域 0），由调用方首见直填（PspAnalyzeImageProperties 位域直写） */
     module->ImageType = PspDetermineImageType(ImagePath, ImageInfo);
-    /* LastWriteTime：本轮 0（从 IMAGE_INFO_EX.FileObject 查询成本高，预留扩展） */
     DaInitialize(&module->Sections, sizeof(WKD_MODULE_SECTION),
-                 POOL_FLAG_NON_PAGED, WKD_MT_MODULE_TAG);
+        POOL_FLAG_NON_PAGED, WKD_MT_MODULE_TAG);
 
-    status = CoCopyUnicodeString(&copiedImagePath, ImagePath);
-    if (!NT_SUCCESS(status)) DbgBreakPoint();   /* 发生严重错误 */
-    module->ImagePath = copiedImagePath;
-
-    PspAnalyzeImageProperties(ImageInfo, &module->ImageProperties);
+    if (ImageInfo) {
+        module->ImageSize = ImageInfo->ImageSize;
+        PspAnalyzeImageProperties(ImageInfo, &module->ImageProperties);
 
 #if (NTDDI_VERSION >= NTDDI_VISTA)
-    /* 扩展信息存在（IMAGE_INFO_EX 可用），获取镜像文件句柄 */
-    if (ImageInfo->ExtendedInfoPresent) {
-        PIMAGE_INFO_EX imageInfoEx =
-            CONTAINING_RECORD(ImageInfo, IMAGE_INFO_EX, ImageInfo);
-
-        if (imageInfoEx->FileObject) {
-            module->FileObject = imageInfoEx->FileObject;
-            // 增加引用计数，避免 uaf
-            ObfReferenceObject(imageInfoEx->FileObject);
+        if (ImageInfo->ExtendedInfoPresent) {
+            module->FileObject =
+                CONTAINING_RECORD(ImageInfo, IMAGE_INFO_EX, ImageInfo)->FileObject;
         }
-        else {
-            // 非常规镜像加载??? 暂不支持
-            DbgBreakPoint();
-        }
-
-    }
-    else {
-        // 非常规镜像加载??? 暂不支持
-        DbgBreakPoint();
-    }
 #endif
+    } else {
+        CoQueryFileIdentity(FltObjects->Instance, FltObjects->FileObject, &fileInfo);
+        module->Instance = FltObjects->Instance;
+        module->FileId = fileInfo.FileId;
+        module->VolumeSerialNumber = fileInfo.VolumeSerialNumber;
+        module->LastWriteTime = fileInfo.LastWriteTime;
+        module->FileObject = FltObjects->FileObject;
+    }
+    if (module->FileObject) ObfReferenceObject(module->FileObject);
+    
+    status = CoNormalizeDosPath(&normalizedPath, ImagePath);
+    if (!NT_SUCCESS(status)) DbgBreakPoint();   /* 发生严重错误 */
+    module->ImagePath = normalizedPath;
 
     *Module = module;
     return STATUS_SUCCESS;
@@ -199,16 +222,16 @@ PspDestroyWkdModule(
 {
     if (!WkdModule) return;
 
-    /* FileObject 引用配对（首见构造 ObfReferenceObject 持有；2026-08-13 修复泄漏）。
+    /* FileObject 引用配对（首见构造 ObfReferenceObject 持有；2026-08-13 修复泄漏；
+     * 2026-09-26 构造路径恢复加引用——此前 FltObjects 载体化重构中
+     * ObfReferenceObject 丢失，存表裸指针 UAF/踩池致内存损坏蓝屏）。
+     * Instance 不维护引用、不解引用（生命周期跟随 Filter，引擎存活期内
+     * 恒有效，FltUnregisterFilter 才释放；2026-09-26 决策）。
      * 注：PsDereferenceWkdModule 标注 max APC_LEVEL，ObDereferenceObject 在 APC_LEVEL 实际安全
      * （引用计数操作不涉分页/调度），严格 SAL 要求 PASSIVE 的话需重构摘表路径。 */
-    if (WkdModule->FileObject) {
-        ObfDereferenceObject(WkdModule->FileObject);
-        WkdModule->FileObject = NULL;
-    }
-    
-    if (WkdModule->ImagePath->Buffer)  ExFreePool(WkdModule->ImagePath->Buffer);
-    if (WkdModule->ImagePath)          ExFreePool(WkdModule->ImagePath);
+    if (WkdModule->FileObject) ObfDereferenceObject(WkdModule->FileObject);
+
+    CoFreeUnicodeStringSafe(WkdModule->ImagePath);
     DaDestroy(&WkdModule->Sections);
     ExFreePoolWithTag(WkdModule, WKD_MT_MODULE_TAG);
 }
@@ -335,7 +358,7 @@ PspShouldRemoveWkdModule(
 
 _Use_decl_annotations_
 NTSTATUS
-MtInitialize(
+PsInitializeMoudleTracker(
     VOID
     )
 {
@@ -346,9 +369,7 @@ MtInitialize(
                                  PsReferenceWkdModule,
                                  PspShouldRemoveWkdModule,
                                  PsDereferenceWkdModule);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
+    if (!NT_SUCCESS(status)) return status;
 
     return STATUS_SUCCESS;
 }
@@ -376,72 +397,155 @@ MtCleanup(
     }
 }
 
+//
+// 身份仲裁（表内对象 vs 本次事件的文件身份）
+// 强身份（双方 FileId 有效）：FileId 必等 + LastWriteTime 双有效时必等
+// （in-place 覆写哨兵；任一方查询失败则跳过该字段）；降级（任一方
+// FileId==0）：退回 ImageSize 比对（2026-10 前对象 / 无 FileObject 事件兼容）。
+//
+// 2026-09-22 通用化：快照/比对逻辑收编 Common\FileUtils——快照由
+// Module 内嵌身份字段打包为 WKD_FILE_IDENTITY 载体，仲裁走
+// CopCheckFileIntegrality（Volume | FileId | LastWriteTime 三哨兵，
+// 语义与原内联比对一致）。
+//
+// 2026-09-22 现场查询下沉：CopCheckFileIntegrality 新签名接收
+// FLT_RELATED_OBJECTS，内部经 CoQueryFileIdentity 现查（仲裁时点最新
+// 指纹）——本函数不再自持 CoQueryFileIdentity；模块域无 FltMgr 回调
+// 上下文，栈上构造载体（通用仲裁仅消费 Instance/FileObject 两字段）。
+//
+_Must_inspect_result_
+static
+BOOLEAN
+PspCheckModuleIdentity(
+    _In_ PWKD_MODULE Module
+    )
+{
+    WKD_FILE_IDENTITY snapshot;
+
+    if (!Module) return FALSE;
+
+    /* 现场通道打包：模块域无 FltMgr 回调上下文，栈上构造
+     * FLT_RELATED_OBJECTS 载体（LoadImage/空壳 Instance 可空，经
+     * CoQueryFileIdentity 裸 FileObject 通道，行为与原直查等价）。
+     *
+     * 2026-09-23 修复（C2166）：WDK 26100 起 FLT_RELATED_OBJECTS 成员
+     * 全部声明为 XXX CONST（Size=USHORT）——微软防回调路径篡改加固，
+     * 成员赋值一律报 C2166「左值指定 const 对象」。const 成员只能经
+     * 声明期初始化器填充，故此声明即构造（初始化器列表，C89 标准行为，
+     * 无 hack / 无警告；字段序与 fltkernel.h 定义一致）。 */
+    FLT_RELATED_OBJECTS fltObjects = {
+        (USHORT)sizeof(FLT_RELATED_OBJECTS),   /* Size */
+        0,                                     /* TransactionContext（TxF mini-version） */
+        NULL,                                  /* Filter */
+        NULL,                                  /* Volume */
+        Module->Instance,                      /* Instance */
+        Module->FileObject,                    /* FileObject */
+        NULL                                   /* Transaction */
+    };
+
+    /* 快照打包：建卡时刻身份（FileId=0 哨兵语义保持上层降级） */
+    RtlZeroMemory(&snapshot, sizeof(snapshot));
+    snapshot.VolumeSerialNumber = Module->VolumeSerialNumber;
+    snapshot.FileId = Module->FileId;
+    snapshot.LastWriteTime = Module->LastWriteTime;
+
+    /* 仲裁走通用函数（内部现查现场指纹；查询首败即弃 → FALSE） */
+    return CopCheckFileIntegrality(&fltObjects, &snapshot,
+        WkdFileIdentityVolumeSerial | WkdFileIdentityFileId | WkdFileIdentityLastWriteTime);
+}
+
 /**************************************************/
 /*              查重或创建（两阶段）                */
+/*  2026-10 升级：ImageInfo/FileObject 可空（       */
+/*  PreAcquireSection 空壳建卡）+ FileId/LastWrite  */
+/*  Time 强身份 + 空壳补全/身份替换（表替换语义）。   */
 /**************************************************/
 
 _Use_decl_annotations_
 NTSTATUS
 PsFindOrCreateModule(
     _In_ PCUNICODE_STRING ImagePath,
-    _In_ const PIMAGE_INFO ImageInfo,
+    _In_opt_ const PIMAGE_INFO ImageInfo,
+    _In_opt_ const PCFLT_RELATED_OBJECTS FltObjects,
     _Out_ PWKD_MODULE* Module,
     _Out_opt_ PBOOLEAN Existing
     )
 {
     NTSTATUS status;
     PWKD_MODULE module;
-    
-    if (!ImageInfo || !Module ||
-        !CoCheckUnicodeStringValidity(ImagePath)) {
+
+    if (!CoCheckUnicodeStringValidity(ImagePath) || !Module ||
+        !((ULONG_PTR)ImageInfo ^ (ULONG_PTR)FltObjects)) {
         return STATUS_INVALID_PARAMETER;
     }
     *Module = NULL;
     if (Existing) *Existing = FALSE;
 
     /* === Phase 1: 查重（锁内 pin） === */
-    module = (PWKD_MODULE)CoLookupHashMapEntry(&g_WkdModuleTable, ImagePath->Buffer, ImagePath->Length);
-    if (module) {
-        if (module->ImageSize == ImageInfo->ImageSize) {
-            /* Identity 匹配 → 复用 */
-            *Module = module;
-            return STATUS_SUCCESS;
-        }
-        /* 同路径文件被替换后重载 → 释放 pin，落新建 */
-        PsDereferenceWkdModule(module);
-        DbgBreakPoint();    /* 异常 */
+    module = (PWKD_MODULE)CoLookupHashMapEntry(
+        &g_WkdModuleTable, ImagePath->Buffer, ImagePath->Length);
+    if (module && PspCheckModuleIdentity(module)) {
+        /* Identity 匹配 → 复用 */
+        *Module = module;
+        if (Existing) *Existing = TRUE;
+        return STATUS_SUCCESS;
     }
-   
-    /* === Phase 2: 锁外解析 + 回表 try-insert === */
-    status = PspCreateModule(ImagePath, ImageInfo, &module);
-    if (!NT_SUCCESS(status)) return status;
-    PspParseModule(ImageInfo->ImageBase, ImageInfo->ImageSize, module);
 
-Retry:
+    /* === Phase 2: 锁外解析 + 回表 try-insert === */
+    status = PspCreateModule(ImagePath, ImageInfo, FltObjects, &module);
+    if (!NT_SUCCESS(status)) return status;
+
+    if (ImageInfo) {
+        /* PE 解析依赖映射后的 ImageBase（LoadImage 事件必有）；空壳建卡跳过，
+         * PE 事实留白，由 LoadImage 替换补全路径接管 */
+        PspParseModule(ImageInfo->ImageBase, ImageInfo->ImageSize, module);
+    }
+
     {
-        BOOLEAN exists = FALSE;
+        ULONG attempts = 3;
+
+    Retry:
+        if (0 == attempts--) { 
+            status = STATUS_UNSUCCESSFUL;
+            goto Cleanup; 
+        }
 
         status = CoInsertHashMap(&g_WkdModuleTable,
-            ImagePath->Buffer, ImagePath->Length, (ULONG64)module, &exists);
+            ImagePath->Buffer, ImagePath->Length, (ULONG64)module, NULL);
         if (NT_SUCCESS(status)) {
             *Module = module;
             return STATUS_SUCCESS;
-        } else if (status == STATUS_OBJECT_NAME_COLLISION && exists) {
-            PWKD_MODULE exist_module;
+        } else if (status == STATUS_OBJECT_NAME_COLLISION) {
+            PWKD_MODULE existing;
 
-            /* 并发创建者胜出：释放自建，取赢家 */
-            exist_module = (PWKD_MODULE)CoLookupHashMapEntry(&g_WkdModuleTable,
-                ImagePath->Buffer, ImagePath->Length);
-            if (exist_module == NULL) {
-                /* 极端竞态：赢家已被并发摘除 → 放弃 */
-                goto Retry;
+            /* 并发创建者胜出 → 取赢家仲裁 */
+            existing = (PWKD_MODULE)CoLookupHashMapEntry(
+                &g_WkdModuleTable, ImagePath->Buffer, ImagePath->Length);
+            /* 极端竞态：赢家已被并发摘除 → 放弃 */
+            if (!existing) goto Retry;
+
+            if (PspCheckModuleIdentity(existing)) {
+                /* 赢家身份匹配且非待补空壳 → 复用赢家，释放自建 */
+                *Module = existing;
+                if (Existing) *Existing = TRUE;
+                status = STATUS_SUCCESS;
+                goto Cleanup;
             }
 
-            /* lookup成功，释放已创建的WKD_MODULE */
-            *Module = exist_module;
-            if (Existing) *Existing = TRUE;
-            status = STATUS_SUCCESS;
-            goto Cleanup;
+            /* 2026-10 表替换（核心升级）：赢家身份不匹配（文件被替换后重载，
+             * 原「假重建」——COLLISION 吞回旧对象导致新事实永不上表——的修复）
+             * 或空壳补全 → 摘旧 key、新对象接管：
+             *   - CoRemoveHashMapEntry 桶锁内 Dereference 表引用（ShouldRemove
+             *     double-check 只摘本对象，不误删并发接管者）；
+             *   - 旧对象此后仅剩 per-process 视图引用，随最后一个视图释放
+             *     ref 归零物理回收（PspDestroyWkdModule 析构 FileObject/
+             *     ImagePath/Sections，正在使用的进程无感切换）。 */
+            if (!CoRemoveHashMapEntry(&g_WkdModuleTable,
+                                      ImagePath->Buffer, ImagePath->Length)) {
+                /* 竞态：旧 key 已被并发摘除（表空窗）→ 重试插入 */
+                PsDereferenceWkdModule(existing);
+                goto Retry;
+            }
         } else {
             /* 上限（WKD_MODULE_TABLE_MAX_ENTRIES）/ 内存不足 → 放弃追踪 */
             goto Cleanup;

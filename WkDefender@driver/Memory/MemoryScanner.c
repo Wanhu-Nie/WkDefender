@@ -34,6 +34,7 @@
 #include <ntifs.h>
 #include "MemoryScanner.h"
 #include <ntstrsafe.h>
+#include "../Common/Utils.h"   /* 统一熵核心 CoCalculateEntropy（2026-09 收敛 MspCalculateIntegerEntropy） */
 
 //
 // 内核态头文件未定义 MEM_IMAGE（MS-4 修复）
@@ -443,12 +444,6 @@ MspTryAcquireReference(
     _Inout_ PMS_SCANNER_INTERNAL Scanner
     );
 
-static ULONG
-MspCalculateIntegerEntropy(
-    _In_reads_bytes_(Size) PUCHAR Buffer,
-    _In_ SIZE_T Size
-    );
-
 //
 // 【WkD 迁移适配】本地桩函数声明
 // 原 SS 依赖 PowerCallback.h 的 ShadowPowerIsOnBattery() 与
@@ -494,63 +489,10 @@ MspSubmitShellcodeEvent(
 /* ======================================================================== */
 
 //
-// 预计算表：-count * log2(count/256) * 256，使用定点运算。
+// 熵计算已收敛至 Common\Utils.c（CoCalculateEntropy 统一核心）：
+//   原 g_EntropyContrib 块熵表 + MspCalculateIntegerEntropy（百分比）
+//   删除，MsScanBuffer 改经 WkdEntropyX1000ToPercent 适配，2026-09。
 //
-// 对于 256 字节的块，若字节值出现 count 次，
-// 其熵贡献（×256）存储在此表中。
-// 熵 = sum_over_byte_values(table[frequency[byte]]) / 256。
-// 结果范围：[0, 8*256 = 2048]，表示 [0.0, 8.0] 比特。
-//
-// 离线计算：table[n] = round(-n * log2(n/256))
-// 使用定点 ×1024 提高精度。
-//
-// 简化方案：entropy * 100 / 8 = percent，纯整数运算。
-// 使用 256 项查找表：g_EntropyContrib[count] = round(-count * log2(count/256) * (1 << 16) / 256)
-//
-// 预计算值：g_EntropyContrib[n] = round(-n * log2(n/256.0) * 256)，n ∈ [0..256]
-// 熵 = sum(g_EntropyContrib[freq[i]])（i ∈ [0..255]），除以 256 得到 bits*256
-// 百分比 = result * 100 / (8 * 256)
-//
-// 这些值在编译期计算，存储于 .rdata（只读）。
-// 运行时无浮点运算。
-//
-static const USHORT g_EntropyContrib[257] = {
-    //  n=0..15
-       0, 2048, 1792, 1621, 1536, 1463, 1408, 1363, 1280, 1258, 1198, 1152, 1109, 1073, 1044, 1015,
-    //  n=16..31
-     990,  965,  945,  924,  903,  886,  867,  851,  834,  819,  804,  789,  776,  762,  749,  736,
-    //  n=32..47
-     724,  712,  700,  689,  678,  667,  657,  647,  636,  627,  617,  607,  598,  589,  580,  572,
-    //  n=48..63
-     563,  555,  547,  539,  531,  523,  516,  508,  501,  494,  487,  480,  474,  467,  460,  454,
-    //  n=64..79
-     448,  441,  435,  429,  423,  417,  411,  406,  400,  395,  389,  384,  378,  373,  368,  363,
-    //  n=80..95
-     358,  353,  348,  343,  338,  334,  329,  324,  320,  315,  311,  306,  302,  298,  293,  289,
-    //  n=96..111
-     285,  281,  277,  273,  269,  265,  261,  257,  253,  250,  246,  242,  239,  235,  231,  228,
-    //  n=112..127
-     224,  221,  217,  214,  211,  207,  204,  201,  197,  194,  191,  188,  185,  182,  179,  176,
-    //  n=128..143
-     173,  170,  167,  164,  161,  158,  155,  153,  150,  147,  144,  142,  139,  136,  134,  131,
-    //  n=144..159
-     129,  126,  124,  121,  119,  116,  114,  111,  109,  107,  104,  102,  100,   97,   95,   93,
-    //  n=160..175
-      91,   89,   86,   84,   82,   80,   78,   76,   74,   72,   70,   68,   66,   64,   62,   60,
-    //  n=176..191
-      58,   56,   54,   53,   51,   49,   47,   46,   44,   42,   40,   39,   37,   36,   34,   32,
-    //  n=192..207
-      31,   29,   28,   26,   25,   23,   22,   20,   19,   18,   16,   15,   14,   12,   11,   10,
-    //  n=208..223
-       9,    7,    6,    5,    4,    3,    2,    1,    0,    0,    0,    0,    0,    0,    0,    0,
-    //  n=224..239
-       0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
-    //  n=240..255
-       0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
-    //  n=256
-       0
-};
-
 /* ======================================================================== */
 /*                          初始化和清理                                      */
 /* ======================================================================== */
@@ -762,8 +704,7 @@ MsShutdown(
     //
     // 取消所有活跃扫描（Push Lock）
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&scanner->Base.ActiveScansLock);
+    WkdAcquirePushLockExclusive(&scanner->Base.ActiveScansLock);
 
     for (entry = scanner->Base.ActiveScans.Flink;
          entry != &scanner->Base.ActiveScans;
@@ -774,8 +715,7 @@ MsShutdown(
         KeSetEvent(&activeScan->CompletionEvent, IO_NO_INCREMENT, FALSE);
     }
 
-    ExReleasePushLockExclusive(&scanner->Base.ActiveScansLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&scanner->Base.ActiveScansLock);
 
     //
     // 等待活跃扫描完成
@@ -853,8 +793,7 @@ MsShutdown(
     //
     // 释放所有模式
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&scanner->Base.PatternLock);
+    WkdAcquirePushLockExclusive(&scanner->Base.PatternLock);
 
     while (!IsListEmpty(&scanner->Base.PatternList)) {
         entry = RemoveHeadList(&scanner->Base.PatternList);
@@ -899,8 +838,7 @@ MsShutdown(
         }
     }
 
-    ExReleasePushLockExclusive(&scanner->Base.PatternLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&scanner->Base.PatternLock);
 
     //
     // 删除 Lookaside List
@@ -1127,8 +1065,7 @@ MsAddPattern(
     //
     // 插入模式链表和哈希表
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&scanner->Base.PatternLock);
+    WkdAcquirePushLockExclusive(&scanner->Base.PatternLock);
 
     InsertTailList(&scanner->Base.PatternList, &pattern->Base.ListEntry);
 
@@ -1143,8 +1080,7 @@ MsAddPattern(
     scanner->Base.AhoCorasickReady = FALSE;
     scanner->AhoCorasick.Built = FALSE;
 
-    ExReleasePushLockExclusive(&scanner->Base.PatternLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&scanner->Base.PatternLock);
 
     *PatternId = pattern->Base.PatternId;
     status = STATUS_SUCCESS;
@@ -1229,8 +1165,7 @@ MsAddPatternWithMask(
     //
     // 找到模式并添加通配符掩码
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&scanner->Base.PatternLock);
+    WkdAcquirePushLockExclusive(&scanner->Base.PatternLock);
 
     pattern = MspFindPatternById(scanner, *PatternId);
     if (pattern != NULL) {
@@ -1250,8 +1185,7 @@ MsAddPatternWithMask(
         }
     }
 
-    ExReleasePushLockExclusive(&scanner->Base.PatternLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&scanner->Base.PatternLock);
 
     //
     // 失败回滚：移除部分添加的模式
@@ -1305,8 +1239,7 @@ MsRemovePattern(
         return STATUS_DEVICE_NOT_READY;
     }
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&scanner->Base.PatternLock);
+    WkdAcquirePushLockExclusive(&scanner->Base.PatternLock);
 
     pattern = MspFindPatternById(scanner, PatternId);
     if (pattern != NULL) {
@@ -1364,8 +1297,7 @@ MsRemovePattern(
         status = STATUS_SUCCESS;
     }
 
-    ExReleasePushLockExclusive(&scanner->Base.PatternLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&scanner->Base.PatternLock);
 
     MspReleaseReference(scanner);
 
@@ -1410,8 +1342,7 @@ MsEnablePattern(
         return STATUS_DEVICE_NOT_READY;
     }
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&scanner->Base.PatternLock);
+    WkdAcquirePushLockExclusive(&scanner->Base.PatternLock);
 
     pattern = MspFindPatternById(scanner, PatternId);
     if (pattern != NULL) {
@@ -1432,8 +1363,7 @@ MsEnablePattern(
         status = STATUS_SUCCESS;
     }
 
-    ExReleasePushLockExclusive(&scanner->Base.PatternLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&scanner->Base.PatternLock);
 
     MspReleaseReference(scanner);
 
@@ -1480,8 +1410,7 @@ MsRebuildSearchTables(
         return STATUS_DEVICE_NOT_READY;
     }
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&scanner->Base.PatternLock);
+    WkdAcquirePushLockExclusive(&scanner->Base.PatternLock);
 
     //
     // 为所有精确模式重建 BMH 表
@@ -1512,8 +1441,7 @@ MsRebuildSearchTables(
         }
     }
 
-    ExReleasePushLockExclusive(&scanner->Base.PatternLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&scanner->Base.PatternLock);
 
     MspReleaseReference(scanner);
 
@@ -1627,8 +1555,7 @@ MmScanProcess(
     // 故在 PatternLock 之内再取 AhoCorasickLock exclusive（MS-AC 修复）
     //
     if (!scanner->Base.AhoCorasickReady && scanner->Base.Config.EnableAhoCorasick) {
-        KeEnterCriticalRegion();
-        ExAcquirePushLockExclusive(&scanner->Base.PatternLock);
+        WkdAcquirePushLockExclusive(&scanner->Base.PatternLock);
         ExAcquirePushLockExclusive(&scanner->Base.AhoCorasickLock);
 
         if (!scanner->AhoCorasick.Built) {
@@ -1636,8 +1563,7 @@ MmScanProcess(
         }
 
         ExReleasePushLockExclusive(&scanner->Base.AhoCorasickLock);
-        ExReleasePushLockExclusive(&scanner->Base.PatternLock);
-        KeLeaveCriticalRegion();
+        WkdReleasePushLockExclusive(&scanner->Base.PatternLock);
     }
 
     //
@@ -1854,8 +1780,7 @@ MsScanBuffer(
     // 可用且模式数大于 3 时使用 Aho-Corasick 自动机
     //
     if (scanner->Base.AhoCorasickReady && scanner->Base.PatternCount > 3) {
-        KeEnterCriticalRegion();
-        ExAcquirePushLockShared(&scanner->Base.AhoCorasickLock);
+        WkdAcquirePushLockShared(&scanner->Base.AhoCorasickLock);
 
         status = MspAhoCorasickSearch(
             scanner,
@@ -1868,8 +1793,7 @@ MsScanBuffer(
             0
         );
 
-        ExReleasePushLockShared(&scanner->Base.AhoCorasickLock);
-        KeLeaveCriticalRegion();
+        WkdReleasePushLockShared(&scanner->Base.AhoCorasickLock);
 
         //
         // AC 自动机仅覆盖大小写敏感的精确模式；
@@ -1890,8 +1814,7 @@ MsScanBuffer(
         //
         // 逐个模式扫描
         //
-        KeEnterCriticalRegion();
-        ExAcquirePushLockShared(&scanner->Base.PatternLock);
+        WkdAcquirePushLockShared(&scanner->Base.PatternLock);
 
         for (entry = scanner->Base.PatternList.Flink;
              entry != &scanner->Base.PatternList;
@@ -1935,8 +1858,7 @@ MsScanBuffer(
             }
         }
 
-        ExReleasePushLockShared(&scanner->Base.PatternLock);
-        KeLeaveCriticalRegion();
+        WkdReleasePushLockShared(&scanner->Base.PatternLock);
     }
 
     //
@@ -2101,12 +2023,10 @@ MsScanAsync(
     //
     // 加入活跃扫描链表（MS-H2 修复：Push Lock 替代自旋锁）
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&scanner->Base.ActiveScansLock);
+    WkdAcquirePushLockExclusive(&scanner->Base.ActiveScansLock);
     InsertTailList(&scanner->Base.ActiveScans, &activeScan->ListEntry);
     InterlockedIncrement(&scanner->Base.ActiveScanCount);
-    ExReleasePushLockExclusive(&scanner->Base.ActiveScansLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&scanner->Base.ActiveScansLock);
 
     //
     // 排队工作项以异步执行。
@@ -2154,8 +2074,7 @@ MsCancelScan(
         return STATUS_DEVICE_NOT_READY;
     }
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&scanner->Base.ActiveScansLock);
+    WkdAcquirePushLockExclusive(&scanner->Base.ActiveScansLock);
 
     for (entry = scanner->Base.ActiveScans.Flink;
          entry != &scanner->Base.ActiveScans;
@@ -2171,8 +2090,7 @@ MsCancelScan(
         }
     }
 
-    ExReleasePushLockExclusive(&scanner->Base.ActiveScansLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&scanner->Base.ActiveScansLock);
 
     MspReleaseReference(scanner);
 
@@ -2318,7 +2236,8 @@ MsCalculateEntropy(
         return STATUS_BUFFER_TOO_SMALL;
     }
 
-    entropy = MspCalculateIntegerEntropy((PUCHAR)Buffer, Size);
+    entropy = WkdEntropyX1000ToPercent(
+        CoCalculateEntropy(Buffer, Size, 256));
 
     *EntropyPercent = entropy;
     if (*EntropyPercent > 100) {
@@ -3365,8 +3284,7 @@ MspScanNonAcPatterns(
     PLIST_ENTRY entry;
     PMS_PATTERN_INTERNAL pattern;
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Scanner->Base.PatternLock);
+    WkdAcquirePushLockShared(&Scanner->Base.PatternLock);
 
     for (entry = Scanner->Base.PatternList.Flink;
          entry != &Scanner->Base.PatternList;
@@ -3421,8 +3339,7 @@ MspScanNonAcPatterns(
         }
     }
 
-    ExReleasePushLockShared(&Scanner->Base.PatternLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Scanner->Base.PatternLock);
 
     return STATUS_SUCCESS;
 }
@@ -3897,8 +3814,7 @@ MmpScanMemroyRegion(
         if (InterlockedCompareExchange(&Scanner->Base.AhoCorasickReady, 0, 0) &&
             Scanner->Base.PatternCount > 3) {
 
-            KeEnterCriticalRegion();
-            ExAcquirePushLockShared(&Scanner->Base.AhoCorasickLock);
+            WkdAcquirePushLockShared(&Scanner->Base.AhoCorasickLock);
 
             MspAhoCorasickSearch(
                 Scanner,
@@ -3911,8 +3827,7 @@ MmpScanMemroyRegion(
                 Protection
             );
 
-            ExReleasePushLockShared(&Scanner->Base.AhoCorasickLock);
-            KeLeaveCriticalRegion();
+            WkdReleasePushLockShared(&Scanner->Base.AhoCorasickLock);
 
             //
             // AC 自动机仅覆盖大小写敏感的精确模式；
@@ -3930,8 +3845,7 @@ MmpScanMemroyRegion(
             );
 
         } else {
-            KeEnterCriticalRegion();
-            ExAcquirePushLockShared(&Scanner->Base.PatternLock);
+            WkdAcquirePushLockShared(&Scanner->Base.PatternLock);
 
             for (entry = Scanner->Base.PatternList.Flink;
                  entry != &Scanner->Base.PatternList;
@@ -3972,8 +3886,7 @@ MmpScanMemroyRegion(
                 }
             }
 
-            ExReleasePushLockShared(&Scanner->Base.PatternLock);
-            KeLeaveCriticalRegion();
+            WkdReleasePushLockShared(&Scanner->Base.PatternLock);
         }
 
         Result->BytesScanned += bytesRead;
@@ -4206,12 +4119,10 @@ Complete:
         //
         // 从活跃扫描链表移除（Push Lock，与所有调用者保持一致）
         //
-        KeEnterCriticalRegion();
-        ExAcquirePushLockExclusive(&scanner->Base.ActiveScansLock);
+        WkdAcquirePushLockExclusive(&scanner->Base.ActiveScansLock);
         RemoveEntryList(&activeScan->ListEntry);
         InterlockedDecrement(&scanner->Base.ActiveScanCount);
-        ExReleasePushLockExclusive(&scanner->Base.ActiveScansLock);
-        KeLeaveCriticalRegion();
+        WkdReleasePushLockExclusive(&scanner->Base.ActiveScansLock);
 
         //
         // 依据捕获的快照更新统计（MS-1 修复）
@@ -4362,84 +4273,8 @@ MspTryAcquireReference(
 // ============================================================================
 //               私有实现 - 熵值计算
 // ============================================================================
-
-/*++
-    MspCalculateIntegerEntropy
-
-    使用预计算查找表进行纯整数 Shannon 熵计算（全程无浮点运算）。
-
-    计算流程：
-    1. 统计各字节出现频率；
-    2. 将频率归一化到 256 基数；
-    3. 对每个字节值查表 g_EntropyContrib[归一化频率]；
-    4. 返回熵值百分比（0-100），其中 0 = 均匀分布，100 = 最大熵。
-
-    参数：
-        Buffer - 待分析的数据缓冲区
-        Size   - 缓冲区字节数
-
-    返回值：
-        熵值百分比（0-100）
---*/
-static ULONG
-MspCalculateIntegerEntropy(
-    _In_reads_bytes_(Size) PUCHAR Buffer,
-    _In_ SIZE_T Size
-)
-{
-    ULONG frequency[256] = { 0 };
-    ULONG normalizedFreq;
-    SIZE_T i;
-    ULONG totalContrib = 0;
-
-    if (Size == 0) {
-        return 0;
-    }
-
-    //
-    // 统计各字节频率
-    //
-    for (i = 0; i < Size; i++) {
-        frequency[Buffer[i]]++;
-    }
-
-    //
-    // 使用预计算表计算熵贡献。
-    // 表以 256 字节块大小频率为索引；其他大小需归一化：
-    // normalizedFreq = freq * 256 / Size。
-    //
-    if (Size == 256) {
-        //
-        // 快速路径：无需归一化
-        //
-        for (i = 0; i < 256; i++) {
-            if (frequency[i] > 0) {
-                totalContrib += g_EntropyContrib[frequency[i]];
-            }
-        }
-    } else {
-        //
-        // 通用路径：将各频率归一化到 256 基数
-        //
-        for (i = 0; i < 256; i++) {
-            if (frequency[i] > 0) {
-                normalizedFreq = (ULONG)((ULONG64)frequency[i] * 256 / Size);
-                if (normalizedFreq > 256) {
-                    normalizedFreq = 256;
-                }
-                if (normalizedFreq > 0) {
-                    totalContrib += g_EntropyContrib[normalizedFreq];
-                }
-            }
-        }
-    }
-
-    //
-    // totalContrib 的单位中最大熵 = 8 * 256 = 2048。
-    // 换算为百分比：percent = totalContrib * 100 / 2048。
-    //
-    return (totalContrib * 100 + 1024) / 2048;  // +1024 用于四舍五入
-}
+// 熵计算已收敛至 Common\Utils.c（CoCalculateEntropy 统一核心 + X1000ToPercent），
+// 原 MspCalculateIntegerEntropy（块熵表实现）删除，2026-09。
 
 //
 // ============================================================================

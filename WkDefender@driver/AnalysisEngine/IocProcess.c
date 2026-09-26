@@ -15,6 +15,17 @@
 #include "../Common/PeCallbacks.h"
 #include <ntimage.h>    /* IMAGE_DOS_HEADER / IMAGE_NT_HEADERS 等 PE 结构（DEP 静态特征采集用） */
 
+/**************************************************/
+/*  剪贴板指示器位（§8 追踪表 Indicators 位图）     */
+/*  2026-10 编译修复：原定义在 §8 区（L2051），晚于 */
+/*  使用点（IocpClipboardTrackProcess L1271），    */
+/*  C 宏必须先声明后使用 → 整体上移至此。           */
+/**************************************************/
+#define IOC_INDICATOR_CLIPBOARD_CMDLINE     0x00000001
+#define IOC_INDICATOR_KNOWN_STEALER_IMAGE   0x00000002
+#define IOC_INDICATOR_RAPID_TEMP_WRITES     0x00000004
+#define IOC_INDICATOR_ENCODED_CLIPBOARD_CMD 0x00000040
+
 //
 // 外部引用：进程监控器全局状态（用于统计计数）
 //
@@ -612,7 +623,7 @@ IocpDetectCommandLine(
     if (Process->Core.ImagePath &&
         IocpExtractFileName(Process->Core.ImagePath, &fileName)) {
         static const PCWSTR psPatterns[] = { L"powershell", L"pwsh" };
-        for (i = 0; i < RTL_NUMBER_OF(psPatterns); i++) {
+        for (i = 0; i < ARRAYSIZE(psPatterns); i++) {
             UNICODE_STRING pat;
             RtlInitUnicodeString(&pat, psPatterns[i]);
             if (IocpFindInUnicodeString(&fileName, &pat)) {
@@ -626,7 +637,7 @@ IocpDetectCommandLine(
      * ImagePath 无 PS 名时，命令行含 powershell/pwsh 也算 PS 上下文） */
     if (!isPowerShell) {
         static const PCWSTR clPatterns[] = { L"powershell", L"pwsh" };
-        for (i = 0; i < RTL_NUMBER_OF(clPatterns); i++) {
+        for (i = 0; i < ARRAYSIZE(clPatterns); i++) {
             UNICODE_STRING pat;
             RtlInitUnicodeString(&pat, clPatterns[i]);
             if (IocpFindInUnicodeString(Process->CommandLine, &pat)) {
@@ -648,7 +659,7 @@ IocpDetectCommandLine(
         static const PCWSTR shortPatterns[] = { L"-e ", L"-ec " };
         BOOLEAN encodedHit = FALSE;
 
-        for (i = 0; i < RTL_NUMBER_OF(longPatterns); i++) {
+        for (i = 0; i < ARRAYSIZE(longPatterns); i++) {
             UNICODE_STRING pat;
             RtlInitUnicodeString(&pat, longPatterns[i]);
             if (IocpFindInUnicodeString(Process->CommandLine, &pat)) {
@@ -657,7 +668,7 @@ IocpDetectCommandLine(
             }
         }
         if (!encodedHit && isPowerShell) {
-            for (i = 0; i < RTL_NUMBER_OF(shortPatterns); i++) {
+            for (i = 0; i < ARRAYSIZE(shortPatterns); i++) {
                 UNICODE_STRING pat;
                 RtlInitUnicodeString(&pat, shortPatterns[i]);
                 if (IocpFindInUnicodeString(Process->CommandLine, &pat)) {
@@ -687,7 +698,7 @@ IocpDetectCommandLine(
         };
         BOOLEAN bypassHit = FALSE;
 
-        for (i = 0; i < RTL_NUMBER_OF(patterns); i++) {
+        for (i = 0; i < ARRAYSIZE(patterns); i++) {
             UNICODE_STRING pat;
             RtlInitUnicodeString(&pat, patterns[i]);
             if (IocpFindInUnicodeString(Process->CommandLine, &pat)) {
@@ -727,7 +738,7 @@ IocpDetectCommandLine(
         };
         BOOLEAN cradleHit = FALSE;
 
-        for (i = 0; i < RTL_NUMBER_OF(patterns); i++) {
+        for (i = 0; i < ARRAYSIZE(patterns); i++) {
             UNICODE_STRING pat;
             RtlInitUnicodeString(&pat, patterns[i]);
             if (IocpFindInUnicodeString(Process->CommandLine, &pat)) {
@@ -846,7 +857,7 @@ IocpDetectCommandLine(
             L"[Reflection.Assembly]", L"Reflection.Assembly",
             L"::Load(", L"FromBase64String",
         };
-        for (i = 0; i < RTL_NUMBER_OF(patterns); i++) {
+        for (i = 0; i < ARRAYSIZE(patterns); i++) {
             UNICODE_STRING pat;
             RtlInitUnicodeString(&pat, patterns[i]);
             if (IocpFindInUnicodeString(Process->CommandLine, &pat)) {
@@ -862,7 +873,7 @@ IocpDetectCommandLine(
     {
         BOOLEAN hasCmdSwitch = FALSE;
         static const PCWSTR switchPatterns[] = { L"/c ", L"/k " };
-        for (i = 0; i < RTL_NUMBER_OF(switchPatterns); i++) {
+        for (i = 0; i < ARRAYSIZE(switchPatterns); i++) {
             UNICODE_STRING pat;
             RtlInitUnicodeString(&pat, switchPatterns[i]);
             if (IocpFindInUnicodeString(Process->CommandLine, &pat)) {
@@ -872,7 +883,7 @@ IocpDetectCommandLine(
         }
         if (hasCmdSwitch) {
             static const PCWSTR chainPatterns[] = { L"&&", L"| ", L"^" };
-            for (i = 0; i < RTL_NUMBER_OF(chainPatterns); i++) {
+            for (i = 0; i < ARRAYSIZE(chainPatterns); i++) {
                 UNICODE_STRING pat;
                 RtlInitUnicodeString(&pat, chainPatterns[i]);
                 if (IocpFindInUnicodeString(Process->CommandLine, &pat)) {
@@ -1473,14 +1484,14 @@ IocpInitializeParentChildRules(
     };
 
     g_IocpKnownParentCount = 0;
-    for (i = 0; i < RTL_NUMBER_OF(KnownParents) && g_IocpKnownParentCount < WKD_MAX_KNOWN_PARENTS; i++) {
+    for (i = 0; i < ARRAYSIZE(KnownParents) && g_IocpKnownParentCount < WKD_MAX_KNOWN_PARENTS; i++) {
         SIZE_T len = wcslen(KnownParents[i]);
         g_IocpKnownParentHashes[g_IocpKnownParentCount++] =
             IocpHashStringInsensitive(KnownParents[i], (ULONG)len);
     }
 
     g_IocpParentChildRuleCount = 0;
-    for (i = 0; i < RTL_NUMBER_OF(SuspiciousRules) && g_IocpParentChildRuleCount < WKD_MAX_PARENT_CHILD_RULES; i++) {
+    for (i = 0; i < ARRAYSIZE(SuspiciousRules) && g_IocpParentChildRuleCount < WKD_MAX_PARENT_CHILD_RULES; i++) {
         SIZE_T parentLen = wcslen(SuspiciousRules[i].Parent);
         SIZE_T childLen = wcslen(SuspiciousRules[i].Child);
         g_IocpParentChildRules[g_IocpParentChildRuleCount].ParentHash =
@@ -1621,7 +1632,7 @@ IocpIsScriptHost(
         L"node.exe", L"java", L"javaw",
     };
 
-    for (ULONG i = 0; i < RTL_NUMBER_OF(ScriptHosts); i++) {
+    for (ULONG i = 0; i < ARRAYSIZE(ScriptHosts); i++) {
         UNICODE_STRING pattern;
         RtlInitUnicodeString(&pattern, ScriptHosts[i]);
         if (IocpFindInUnicodeString(&fileName, &pattern)) {
@@ -1665,7 +1676,7 @@ IocpWslIsNativeEscapeTarget(
     _In_ PCUNICODE_STRING ImageName
     )
 {
-    for (ULONG i = 0; i < RTL_NUMBER_OF(g_WslNativeEscapeTargets); i++) {
+    for (ULONG i = 0; i < ARRAYSIZE(g_WslNativeEscapeTargets); i++) {
         UNICODE_STRING pattern;
         RtlInitUnicodeString(&pattern, g_WslNativeEscapeTargets[i]);
         if (RtlEqualUnicodeString(ImageName, &pattern, TRUE)) {
@@ -1719,7 +1730,7 @@ Return Value:
 
     /* Step 2: 镜像名分类（bash.exe 不在此分类，SS WSL-11） */
     if (hasImageName) {
-        for (ULONG i = 0; i < RTL_NUMBER_OF(g_WslProcessNames); i++) {
+        for (ULONG i = 0; i < ARRAYSIZE(g_WslProcessNames); i++) {
             UNICODE_STRING pattern;
             RtlInitUnicodeString(&pattern, g_WslProcessNames[i]);
             if (RtlEqualUnicodeString(&imageName, &pattern, TRUE)) {
@@ -2021,7 +2032,7 @@ IocInitializeParentChildRules(
 /*                                                 */
 /*   ★ 不接入原因:                                  */
 /*     1. wkd 驱动文件系统 minifilter 未激活        */
-/*        (编排器 FsInitialize 内未启用本追踪表; 薄层  */
+/*        (编排器 FsInitializeFileSystemEngine 内未启用本追踪表; 薄层  */
 /*         FspPreWrite 为空骨架), 无文件写入事件源;   */
 /*     2. per-PID 追踪表与 WKD_PROCESS/进程对状态   */
 /*        语义重叠, 进程创建信号已由 §3.2 活代码     */
@@ -2047,11 +2058,8 @@ IocInitializeParentChildRules(
 //
 // 剪贴板指示器位（CBMON_INDICATOR；仅命令/镜像名/编码已由
 // §3.2 活代码覆盖，RapidTempWrites 为写回调专用）
+// ★ 2026-10 宏定义已上移至文件头（使用点先于本区），此处不重复定义。
 //
-#define IOC_INDICATOR_CLIPBOARD_CMDLINE     0x00000001
-#define IOC_INDICATOR_KNOWN_STEALER_IMAGE   0x00000002
-#define IOC_INDICATOR_RAPID_TEMP_WRITES     0x00000004
-#define IOC_INDICATOR_ENCODED_CLIPBOARD_CMD 0x00000040
 
 //
 // §8 追踪条目（CBMON_PROCESS_ENTRY L122-137）
@@ -2418,7 +2426,7 @@ IocpClipboardShutdown(
 /*                                                   */
 /*   ★ 不接入原因:                                    */
 /*     1. wkd 驱动文件系统 minifilter 未激活          */
-/*        (编排器 FsInitialize 内未启用本追踪表; 能力   */
+/*        (编排器 FsInitializeFileSystemEngine 内未启用本追踪表; 能力   */
 /*        模块 FsPreCreateNotifyCallback 仅为 YARA 扫描  */
 /*        回路), 无文件访问事件源;                     */
 /*     2. 依赖进程侧 WKD_BEHAVIOR_WSL_PROCESS 标志     */
@@ -2458,7 +2466,7 @@ IocpWslIsCredentialPath(
         return FALSE;
     }
 
-    for (ULONG i = 0; i < RTL_NUMBER_OF(g_WslCredentialPaths); i++) {
+    for (ULONG i = 0; i < ARRAYSIZE(g_WslCredentialPaths); i++) {
         UNICODE_STRING pattern;
         RtlInitUnicodeString(&pattern, g_WslCredentialPaths[i]);
         if (FileName->Length >= pattern.Length) {

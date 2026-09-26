@@ -7,6 +7,7 @@
 /**************************************************/
 
 #include "PeCallbacks.h"
+#include "Utils.h"   /* 统一熵核心 CoCalculateEntropy + X1000ToX100 */
 
 /**************************************************/
 /*            安全缓解映射（ProcessAnalyzer）       */
@@ -86,7 +87,8 @@ WkdPeCbMitigationsOnComplete(
     sample = (sizeOfImage < 0x10000) ? sizeOfImage : 0x10000;
     if (sample > 0 && NT_SUCCESS(WkdPeGetDataAtRva(Ctx, 0, sample, &ptr, &bounded)) &&
         ptr != NULL) {
-        mit->ImageEntropy = WkdPeEntropyShannon((PUCHAR)ptr, (ULONG)bounded);
+        mit->ImageEntropy = CoEntropyX1000ToX100(
+            CoCalculateEntropy(ptr, bounded, 256));
     }
     return STATUS_SUCCESS;
 }
@@ -349,7 +351,8 @@ WkdPeCbPsInfoOnSection(
     if (sample > 0 &&
         NT_SUCCESS(WkdPeGetDataAtRva(Ctx, Section->VirtualAddress, sample, &ptr, &bounded)) &&
         ptr != NULL) {
-        si->Entropy = WkdPeEntropyShannon((PUCHAR)ptr, (ULONG)bounded);
+        si->Entropy = CoEntropyX1000ToX100(
+            CoCalculateEntropy(ptr, bounded, 256));
     }
     return STATUS_SUCCESS;
 }

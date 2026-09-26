@@ -359,8 +359,7 @@ ImShutdown(
 
     /* 摘离并释放全部事件节点 */
     InitializeListHead(&freeList);
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&protection->EventLock);
+    WkdAcquirePushLockExclusive(&protection->EventLock);
     {
         PLIST_ENTRY entry = protection->EventList.Flink;
         while (entry != &protection->EventList) {
@@ -372,8 +371,7 @@ ImShutdown(
         InitializeListHead(&protection->EventList);
         protection->EventCount = 0;
     }
-    ExReleasePushLockExclusive(&protection->EventLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&protection->EventLock);
 
     ImpFreeEventList(&freeList);
 
@@ -697,8 +695,7 @@ ImpRecordEvent(
 
     InitializeListHead(&freeList);
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&protection->EventLock);
+    WkdAcquirePushLockExclusive(&protection->EventLock);
     {
         if (protection->EventCount >= IM_MAX_EVENTS) {
             ImpEvictOldestEventsLocked(protection, IM_MAX_EVENTS - 1, &freeList);
@@ -706,8 +703,7 @@ ImpRecordEvent(
         InsertTailList(&protection->EventList, &evt->ListEntry);
         protection->EventCount++;
     }
-    ExReleasePushLockExclusive(&protection->EventLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&protection->EventLock);
 
     ImpFreeEventList(&freeList);
 }
@@ -943,8 +939,7 @@ ImGetEvents(
 
     *ReturnedCount = 0;
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&protection->EventLock);
+    WkdAcquirePushLockShared(&protection->EventLock);
     {
         for (entry = protection->EventList.Flink;
              entry != &protection->EventList && count < MaxEvents;
@@ -955,8 +950,7 @@ ImGetEvents(
             count++;
         }
     }
-    ExReleasePushLockShared(&protection->EventLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&protection->EventLock);
 
     *ReturnedCount = count;
     return STATUS_SUCCESS;
@@ -1006,8 +1000,7 @@ ImClearEvents(
     }
 
     InitializeListHead(&freeList);
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&protection->EventLock);
+    WkdAcquirePushLockExclusive(&protection->EventLock);
     {
         PLIST_ENTRY entry = protection->EventList.Flink;
         while (entry != &protection->EventList) {
@@ -1019,8 +1012,7 @@ ImClearEvents(
         InitializeListHead(&protection->EventList);
         protection->EventCount = 0;
     }
-    ExReleasePushLockExclusive(&protection->EventLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&protection->EventLock);
 
     ImpFreeEventList(&freeList);
     return STATUS_SUCCESS;

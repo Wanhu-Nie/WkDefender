@@ -7,7 +7,7 @@
 #include "../Notification/MessageSync.h"
 #include "../AnalysisEngine/IocEngine.h"
 #include "../AnalysisEngine/AnalysisEngine.h"
-#include "../Common/Exempts/Exempts.h"
+#include "../Include/Exempts.h"
 #include "../AccessControl/SelfProtectionEngine.h"   /* 自防护引擎：防卸载句柄访问剥离（经引擎暴露接口调用） */
 #include "../Process/ProcessAccessProtection.h"       /* Pap 进程访问保护引擎（机制/策略解耦：本文件为机制层） */
 #include "../Process/ThreadAccessProtection.h"        /* Tap 线程访问保护引擎（线程级剥离，2026-09-05） */
@@ -908,8 +908,7 @@ PapAddAccessPolicy(
         return STATUS_INVALID_PARAMETER;
     }
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&g_PapRuntime.PolicyLock);
+    WkdAcquirePushLockExclusive(&g_PapRuntime.PolicyLock);
 
     //
     // 已存在（同分类+PID）则更新
@@ -924,15 +923,13 @@ PapAddAccessPolicy(
         if (g_PapRuntime.AccessPolicies[i].Category == Policy->Category &&
             g_PapRuntime.AccessPolicies[i].ProcessId == Policy->ProcessId) {
             g_PapRuntime.AccessPolicies[i].DeniedAccess = Policy->DeniedAccess;
-            ExReleasePushLockExclusive(&g_PapRuntime.PolicyLock);
-            KeLeaveCriticalRegion();
+            WkdReleasePushLockExclusive(&g_PapRuntime.PolicyLock);
             return STATUS_SUCCESS;
         }
     }
 
     if (freeIndex < 0) {
-        ExReleasePushLockExclusive(&g_PapRuntime.PolicyLock);
-        KeLeaveCriticalRegion();
+        WkdReleasePushLockExclusive(&g_PapRuntime.PolicyLock);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -940,8 +937,7 @@ PapAddAccessPolicy(
     g_PapRuntime.AccessPolicies[freeIndex].InUse = TRUE;
     InterlockedIncrement(&g_PapRuntime.PolicyCount);
 
-    ExReleasePushLockExclusive(&g_PapRuntime.PolicyLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&g_PapRuntime.PolicyLock);
 
     return STATUS_SUCCESS;
 }
@@ -956,8 +952,7 @@ PapRemovePoliciesForCategory(
 
     PAGED_CODE();
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&g_PapRuntime.PolicyLock);
+    WkdAcquirePushLockExclusive(&g_PapRuntime.PolicyLock);
 
     for (i = 0; i < WKD_PAP_MAX_POLICIES; i++) {
         if (g_PapRuntime.AccessPolicies[i].InUse &&
@@ -967,8 +962,7 @@ PapRemovePoliciesForCategory(
         }
     }
 
-    ExReleasePushLockExclusive(&g_PapRuntime.PolicyLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&g_PapRuntime.PolicyLock);
 }
 
 _Use_decl_annotations_
@@ -1287,7 +1281,7 @@ Routine Description:
     // 组装注册结构（与现有 ObjectManager.c 保持一致，不显式设置 Altitude）
     //
     callbackReg.Version = OB_FLT_REGISTRATION_VERSION;
-    callbackReg.OperationRegistrationCount = RTL_NUMBER_OF(operationRegs);
+    callbackReg.OperationRegistrationCount = ARRAYSIZE(operationRegs);
     callbackReg.OperationRegistration = operationRegs;
     callbackReg.RegistrationContext = NULL;
 
@@ -2427,7 +2421,7 @@ Returns:
          * 已收敛为 Tap 审计入口直读安全上下文画像。 */
 
         /* ---- 跳过白名单 ---- */
-        if (ExemptsIsProcessTrusted(sourceProcessId)) {
+        if (ExtShouldTrutProcess(sourceProcessId)) {
             goto Permit;
         }
 

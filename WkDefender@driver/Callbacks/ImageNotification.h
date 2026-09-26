@@ -227,7 +227,7 @@ typedef VOID (*IMG_POST_LOAD_CALLBACK)(
 
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
-CbInitializeImageNotify(
+CbInitializeImageNotification(
     VOID
     );
 

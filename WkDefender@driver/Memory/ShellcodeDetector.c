@@ -65,6 +65,7 @@
 // 内存分配/释放已按 WkD 规范替换：ShadowStrikeAllocatePoolWithTag -> ExAllocatePool2，
 // ShadowStrikeFreePoolWithTag -> ExFreePoolWithTag。
 #include <ntstrsafe.h>
+#include "../Common/Utils.h"   /* 统一熵核心 CoCalculateEntropy + X1000ToPercent（收敛 SdpCalculateEntropy） */
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(PAGE, SdInitialize)
@@ -261,12 +262,6 @@ SdpCleanupSignatureDatabase(
     _Inout_ PSD_DETECTOR Detector
     );
 
-static ULONG
-SdpCalculateEntropy(
-    _In_reads_bytes_(Size) PUCHAR Buffer,
-    _In_ SIZE_T Size
-    );
-
 static BOOLEAN
 SdpDetectNopSledInternal(
     _In_ PSD_SCAN_CONTEXT Context,
@@ -410,11 +405,9 @@ SdpSnapshotConfig(
     _Out_ PSD_CONFIG ConfigOut
     )
 {
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Detector->ConfigLock);
+    WkdAcquirePushLockShared(&Detector->ConfigLock);
     RtlCopyMemory(ConfigOut, &Detector->Config, sizeof(SD_CONFIG));
-    ExReleasePushLockShared(&Detector->ConfigLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Detector->ConfigLock);
 }
 
 /**
@@ -646,11 +639,9 @@ SdSetConfig(
     //
     // H-3 fix: Update config under exclusive lock to prevent torn reads
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Detector->ConfigLock);
+    WkdAcquirePushLockExclusive(&Detector->ConfigLock);
     RtlCopyMemory(&Detector->Config, Config, sizeof(SD_CONFIG));
-    ExReleasePushLockExclusive(&Detector->ConfigLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Detector->ConfigLock);
 
     SdpReleaseReference(Detector);
     return STATUS_SUCCESS;
@@ -771,7 +762,8 @@ Return Value:
     // 1. Entropy analysis
     //
     if (config.EnableEntropyAnalysis) {
-        result->EntropyPercent = SdpCalculateEntropy(context.Buffer, context.Size);
+        result->EntropyPercent = WkdEntropyX1000ToPercent(
+            CoCalculateEntropy(context.Buffer, context.Size, 256));
         result->HighEntropy = (result->EntropyPercent >= config.EntropyThreshold);
 
         if (result->HighEntropy) {
@@ -1547,8 +1539,7 @@ SdAddApiHash(
     //
     // Add to list
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Detector->ApiHashes.Lock);
+    WkdAcquirePushLockExclusive(&Detector->ApiHashes.Lock);
 
     //
     // SC2-H3: Re-check the cap under exclusive lock. The original read was
@@ -1556,8 +1547,7 @@ SdAddApiHash(
     // succeed, exceeding SD_MAX_API_HASHES.
     //
     if (Detector->ApiHashes.HashCount >= SD_MAX_API_HASHES) {
-        ExReleasePushLockExclusive(&Detector->ApiHashes.Lock);
-        KeLeaveCriticalRegion();
+        WkdReleasePushLockExclusive(&Detector->ApiHashes.Lock);
         ExFreePoolWithTag(entry, SD_POOL_TAG_PATTERN);
         SdpReleaseReference(Detector);
         return STATUS_QUOTA_EXCEEDED;
@@ -1574,8 +1564,7 @@ SdAddApiHash(
         );
 
         if (Detector->ApiHashes.HashTable == NULL) {
-            ExReleasePushLockExclusive(&Detector->ApiHashes.Lock);
-            KeLeaveCriticalRegion();
+            WkdReleasePushLockExclusive(&Detector->ApiHashes.Lock);
             ExFreePoolWithTag(entry, SD_POOL_TAG_PATTERN);
             SdpReleaseReference(Detector);
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -1588,8 +1577,7 @@ SdAddApiHash(
     InsertTailList(hashTable, &entry->ListEntry);
     Detector->ApiHashes.HashCount++;
 
-    ExReleasePushLockExclusive(&Detector->ApiHashes.Lock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Detector->ApiHashes.Lock);
 
     SdpReleaseReference(Detector);
     return STATUS_SUCCESS;
@@ -1631,8 +1619,7 @@ SdLookupApiHash(
     ApiName[0] = '\0';
     DllName[0] = '\0';
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&Detector->ApiHashes.Lock);
+    WkdAcquirePushLockShared(&Detector->ApiHashes.Lock);
 
     hashTable = (PLIST_ENTRY)Detector->ApiHashes.HashTable;
     if (hashTable != NULL) {
@@ -1648,8 +1635,7 @@ SdLookupApiHash(
         }
     }
 
-    ExReleasePushLockShared(&Detector->ApiHashes.Lock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&Detector->ApiHashes.Lock);
 
     SdpReleaseReference(Detector);
     return status;
@@ -2121,8 +2107,7 @@ SdpCleanupApiHashDatabase(
     PLIST_ENTRY entry;
     PLIST_ENTRY next;
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Detector->ApiHashes.Lock);
+    WkdAcquirePushLockExclusive(&Detector->ApiHashes.Lock);
 
     hashTable = (PLIST_ENTRY)Detector->ApiHashes.HashTable;
     if (hashTable != NULL) {
@@ -2139,8 +2124,7 @@ SdpCleanupApiHashDatabase(
 
     Detector->ApiHashes.HashCount = 0;
 
-    ExReleasePushLockExclusive(&Detector->ApiHashes.Lock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Detector->ApiHashes.Lock);
 }
 
 
@@ -2153,8 +2137,7 @@ SdpCleanupSignatureDatabase(
     PLIST_ENTRY entry;
     PLIST_ENTRY next;
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Detector->Signatures.Lock);
+    WkdAcquirePushLockExclusive(&Detector->Signatures.Lock);
 
     sigTable = (PLIST_ENTRY)Detector->Signatures.SignatureDatabase;
     if (sigTable != NULL) {
@@ -2171,107 +2154,9 @@ SdpCleanupSignatureDatabase(
 
     Detector->Signatures.SignatureCount = 0;
 
-    ExReleasePushLockExclusive(&Detector->Signatures.Lock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&Detector->Signatures.Lock);
 }
 
-
-static ULONG
-SdpCalculateEntropy(
-    _In_reads_bytes_(Size) PUCHAR Buffer,
-    _In_ SIZE_T Size
-    )
-/*++
-
-Routine Description:
-
-    M-3 fix: Calculates Shannon entropy of a buffer as a percentage (0-100).
-    Uses correct formula: H = -sum(p * log2(p)) where p = freq[i] / N.
-    
-    Integer approximation:
-      H = log2(N) - (1/N) * sum(freq[i] * log2(freq[i])) for freq[i] > 0
-    
-    Scaled: result = H * 100 / 8 (max entropy = 8 bits/byte = 100%)
-
---*/
-{
-    ULONG frequency[256] = {0};
-    SIZE_T i;
-    ULONG64 sumFLogF = 0;
-    ULONG log2N;
-    ULONG64 entropyScaled;
-
-    if (Size == 0) {
-        return 0;
-    }
-
-    //
-    // Count byte frequencies
-    //
-    for (i = 0; i < Size; i++) {
-        frequency[Buffer[i]]++;
-    }
-
-    //
-    // Integer log2 approximation via bit-scan
-    //
-    #define SD_ILOG2(val, result) \
-        do { \
-            ULONG _t = (val); \
-            (result) = 0; \
-            while (_t > 1) { _t >>= 1; (result)++; } \
-        } while (0)
-
-    //
-    // Compute log2(N)
-    //
-    {
-        ULONG tempN = (ULONG)min(Size, (SIZE_T)MAXULONG);
-        SD_ILOG2(tempN, log2N);
-    }
-
-    //
-    // Compute sum(f * log2(f)) for all f > 0
-    //
-    for (i = 0; i < 256; i++) {
-        if (frequency[i] > 1) {  // log2(1) = 0, so skip freq=1
-            ULONG log2F;
-            SD_ILOG2(frequency[i], log2F);
-            sumFLogF += (ULONG64)frequency[i] * log2F;
-        }
-        // freq=0 contributes 0, freq=1 contributes 1*0=0
-    }
-
-    //
-    // H = log2(N) - (1/N) * sumFLogF
-    // Scale to percentage: result = H * 100 / 8
-    // Combined: result = (log2(N) * 100 / 8) - (sumFLogF * 100) / (N * 8)
-    //
-    // To avoid truncation, multiply first:
-    //   result = (log2(N) * 100 * N - sumFLogF * 100) / (N * 8)
-    //          = 100 * (log2(N) * N - sumFLogF) / (N * 8)
-    //
-    {
-        ULONG64 n64 = (ULONG64)Size;
-        ULONG64 numerator;
-
-        if (n64 == 0) return 0;
-
-        // log2(N) * N might be small enough to fit easily
-        if ((ULONG64)log2N * n64 < sumFLogF) {
-            return 0;  // Shouldn't happen with valid data, but safety check
-        }
-
-        numerator = ((ULONG64)log2N * n64) - sumFLogF;
-        entropyScaled = (numerator * 100) / (n64 * 8);
-
-        if (entropyScaled > 100) entropyScaled = 100;
-    }
-
-    #undef SD_ILOG2
-
-    return (ULONG)entropyScaled;
-}
 
 
 static BOOLEAN
@@ -2627,13 +2512,11 @@ Routine Description:
     //
     // SC-6: Acquire hash lock once for all lookups in this scan
     //
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&detector->ApiHashes.Lock);
+    WkdAcquirePushLockShared(&detector->ApiHashes.Lock);
 
     hashTable = (PLIST_ENTRY)detector->ApiHashes.HashTable;
     if (hashTable == NULL) {
-        ExReleasePushLockShared(&detector->ApiHashes.Lock);
-        KeLeaveCriticalRegion();
+        WkdReleasePushLockShared(&detector->ApiHashes.Lock);
         return FALSE;
     }
 
@@ -2687,8 +2570,7 @@ Routine Description:
         }
     }
 
-    ExReleasePushLockShared(&detector->ApiHashes.Lock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&detector->ApiHashes.Lock);
 
     ApiHashInfo->ResolvedCount = hashesFound;
 
@@ -2989,8 +2871,7 @@ Routine Description:
     PLIST_ENTRY entry;
     BOOLEAN matched = FALSE;
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&detector->Signatures.Lock);
+    WkdAcquirePushLockShared(&detector->Signatures.Lock);
 
     sigTable = (PLIST_ENTRY)detector->Signatures.SignatureDatabase;
     if (sigTable != NULL) {
@@ -3026,8 +2907,7 @@ Routine Description:
         }
     }
 
-    ExReleasePushLockShared(&detector->Signatures.Lock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&detector->Signatures.Lock);
 
     return matched;
 }

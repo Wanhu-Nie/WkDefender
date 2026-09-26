@@ -12,7 +12,7 @@
 #include "SyscallAggregation.h"
 #include "../AnalysisEngine/IocEngine.h"
 #include "../AnalysisEngine/AnalysisEngine.h"
-#include "../Common/Exempts/Exempts.h"
+#include "../Include/Exempts.h"
 //
 // 检查目标 PID 是否为 LSASS（用于跨进程 syscall 检测）
 //
@@ -1748,7 +1748,7 @@ ShpEtwCallback(
     //
     {
         currentWkdProcess = PsLookupWkdProcessByProcessId(PsGetCurrentProcessId());
-        if (currentWkdProcess && ExemptsIsProcessTrusted(currentWkdProcess->Core.ProcessId)) {
+        if (currentWkdProcess && ExtShouldTrutProcess(currentWkdProcess->Core.ProcessId)) {
             goto Rdtsc;
         }
     }

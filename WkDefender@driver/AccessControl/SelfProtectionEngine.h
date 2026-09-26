@@ -1,11 +1,12 @@
 ﻿/*++
-    SelfProtection/SelfProtectionEngine.h - 自防护子系统编排器（唯一对外公共头）
+    SelfProtection/SelfProtectionEngine.h - 访问控制子系统编排器（唯一对外公共头）
+    （2026-10 与 AccessControlEngine.c 配套：实现文件已重命名，本公共头保留原名）
 
     Purpose:
-        自防护子系统（SelfProtection）的唯一对外接口。
+        访问控制子系统（Access Control）的唯一对外接口。
         外部世界（WkdEntry / Callbacks / Notification）【只能】通过本头文件的
-        函数与自防护引擎交互，严禁直接引用或调用内部组件
-        （CallbackProtection / AntiUnload）的头文件与函数。
+        函数与访问控制引擎交互，严禁直接引用或调用内部组件
+        （CallbackProtection / AntiUnload / FileProtection）的头文件与函数。
 
         编排器组合持有内部组件：
         - 回调代码完整性保护（CallbackProtection, CP）
@@ -16,12 +17,13 @@
                SHA-256 基线并周期比对，检测内存篡改（IAT/导出钩子、
                代码补丁、数据损坏、头篡改）并上报。
 
-        编排流水线：
-            SpCreateSelfProtectionEngine    -> SpInitializeSelfProtectionEngine -> (SpRegisterSelfProtectionCallback*)
-                             -> SppStartSelfProtectionEngine -> ... -> SpShutdownSelfProtectionEngine
+        编排流水线（2026-10 单例化，SpCreateSelfProtectionEngine 已删除，
+        分配逻辑并入 AcInitializeAccessControlEngine，全部生命周期 API 无参）：
+            AcInitializeAccessControlEngine -> SppStartSelfProtectionEngine
+                               -> ... -> SpShutdownSelfProtectionEngine
 
     Rundown 语义（重要）:
-        - 自防护引擎持有【唯一】EX_RUNDOWN_REF，作为整个子系统的生命周期
+        - 访问控制引擎持有【唯一】EX_RUNDOWN_REF，作为整个子系统的生命周期
           保护与关闭同步点。
         - 只有【暴露给外部的异步入口】才需要获取/释放该 rundown：
             * SpEngineUnloadPrepare      — 由 ALPC 命令处理线程异步调用
@@ -32,8 +34,8 @@
     关闭时序（WkdEntry DriverUnload）:
         1. 先注销 OB 回调（CbObjectNotifyCleanup，外部执行，阻止新的
            句柄访问进入 OB 回调）
-        2. 再调用 SpShutdownSelfProtectionEngine（本引擎在内部停定时器、等待
-           rundown 排空后逆序释放 CP/AU）
+        2. 再调用 SpShutdownSelfProtectionEngine()（无参，本引擎在内部停
+           定时器、等待 rundown 排空后逆序释放 CP/AU）
 
     Copyright (c) WkDefender Team
 --*/
@@ -68,7 +70,9 @@ typedef enum _WKD_SP_CALLBACK_TYPE {
 } WKD_SP_CALLBACK_TYPE, *PWKD_SP_CALLBACK_TYPE;
 
 /* ============================================================================
- * 自防护引擎（不透明句柄，结构定义在 SelfProtectionEngine.c 中）
+ * 访问控制引擎（不透明句柄；2026-10 单例化：全局唯一实例 g_SpEngine 定义于
+ * AccessControlEngine.c，子系统内部经 AccessControlInternal.h 的 extern 直接
+ * 访问；结构定义在 AccessControlInternal.h（私有头）中，本公共头不暴露成员）
  * ============================================================================ */
 
 typedef struct _WKD_ACCESS_CONTROL_ENGINE WKD_ACCESS_CONTROL_ENGINE,
@@ -76,40 +80,30 @@ typedef struct _WKD_ACCESS_CONTROL_ENGINE WKD_ACCESS_CONTROL_ENGINE,
 
 /* ============================================================================
  * 生命周期编排 API（PASSIVE_LEVEL，DriverEntry / DriverUnload 调用）
+ * 2026-10 单例化：全部无参，内部操作全局唯一实例 g_SpEngine。
  * ============================================================================ */
 
 //
-// 创建自防护引擎（分配句柄）。
-// 此时仅分配并初始化引擎级 rundown，尚未创建内部组件。
-// 运行环境: PASSIVE_LEVEL
-//
-_IRQL_requires_(PASSIVE_LEVEL)
-_Must_inspect_result_
-NTSTATUS
-SpCreateSelfProtectionEngine(
-    _Out_ PWKD_ACCESS_CONTROL_ENGINE* Engine
-    );
-
-//
-// 初始化自防护引擎的各个内部组件：
+// 创建并初始化访问控制引擎（原 SpCreateSelfProtectionEngine 的分配逻辑已
+// 并入本函数）：
+//   - 分配引擎主结构 + 初始化引擎级 rundown（原 SpCreateSelfProtectionEngine）
 //   - SHA-256 公共设施
 //   - 回调代码完整性保护（CP）
 //   - 防卸载保护（AU，置空 DriverObject->DriverUnload 保存 OriginalUnload）
 //   - 防调试保护（AD，周期检测内核/用户调试器/Hypervisor/Verifier/CrashDump）
 //   - 驱动自我完整性监控（IM，复用 CoParsePe 建立驱动内存映像 SHA-256 基线）
 // 非致命：任一组件初始化失败仅丧失对应能力，不阻断整体启动。
-// 引擎必须已由 SpCreateSelfProtectionEngine 创建。
 // 运行环境: PASSIVE_LEVEL
 //
 _IRQL_requires_(PASSIVE_LEVEL)
 _Must_inspect_result_
 NTSTATUS
-SpInitializeSelfProtectionEngine(
-    _Out_ PWKD_ACCESS_CONTROL_ENGINE* Engine
+AcInitializeAccessControlEngine(
+    VOID
     );
 
 //
-// 关闭自防护引擎（统一逆序清理）。
+// 关闭访问控制引擎（统一逆序清理）。
 //   - 停止 IM 周期校验定时器并等待排空
 //   - 停止 CP 周期验证定时器并等待排空
 //   - 等待引擎 rundown 排空（外部异步入口）
@@ -117,7 +111,7 @@ SpInitializeSelfProtectionEngine(
 //   - 关闭 CP（释放回调条目链表、Lookaside、定时器）
 //   - 关闭 IM（释放节基线、事件、上下文）
 //   - 关闭 RG（释放键列表、保护器）
-//   - 关闭 SHA-256 公共设施，最后释放引擎
+//   - 关闭 SHA-256 公共设施，最后释放引擎并清空 g_SpEngine
 // 调用前提：外部必须已注销 OB 回调和 CM 回调（CbShutdownRegistryNotify），
 //           确保不再有新的 SpEngineShouldBlockRegistryAccess 进入。NULL 安全。
 // 运行环境: PASSIVE_LEVEL
@@ -125,7 +119,7 @@ SpInitializeSelfProtectionEngine(
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID
 SpShutdownSelfProtectionEngine(
-    _Inout_ _Pre_valid_ _Post_invalid_ PWKD_ACCESS_CONTROL_ENGINE Engine
+    VOID
     );
 
 //
@@ -168,7 +162,27 @@ AcAuditRegistryAccess(
     );
 
 //
+// 判定是否应 BLOCK 一次文件系统操作（文件自保护消费者入口）。
+// 由 FileSystem 回调（PreCreate/PreWrite/PreSetInfo/PreAcquireSection）调用，
+// 是 FS 侧访问 EDR 自保护裁决的【唯一】入口。内部获取引擎 rundown 后转调
+// FP（AcpShouldBlockFileAccessInternal）完成豁免（受保护进程放行）、受保护路径命中
+// 判定与写/删/改名/执行映射维度拦截。
+// 若引擎关闭中（rundown 获取失败），返回 FALSE 表示放行（尽力而为，
+// 不阻断文件系统写，与卸载窗口 fail-open 语义一致）。
+// 运行环境: PASSIVE_LEVEL（minifilter 预操作回调上下文）
+//
+_IRQL_requires_(PASSIVE_LEVEL)
+BOOLEAN
+AcShouldBlockFileAccess(
+    _In_ HANDLE ProcessId,
+    _In_ PCUNICODE_STRING FileName,
+    _In_ ACCESS_MASK DesiredAccess,
+    _In_ BOOLEAN IsWriteOp
+    );
+
+//
 // 保护一个注册表键/键前缀（注册表自保护配置入口）。
+// 2026-10 单例化：无引擎参数（内部操作全局唯一实例 g_SpEngine）。
 // 转调 RG（RgpProtectKey）。当前无外部调用者（预留 API，供后续 Agent
 // 策略推送受保护键）。运行环境: PASSIVE_LEVEL
 //
@@ -176,18 +190,17 @@ _IRQL_requires_(PASSIVE_LEVEL)
 _Must_inspect_result_
 NTSTATUS
 SpEngineProtectRegistryKey(
-    _In_ PWKD_ACCESS_CONTROL_ENGINE Engine,
     _In_ PCWSTR KeyPath
     );
 
 //
 // 注销对一个注册表键/键前缀的保护（注册表自保护配置入口）。
+// 2026-10 单例化：无引擎参数（内部操作全局唯一实例 g_SpEngine）。
 // 转调 RG（RgpUnprotectKey）。运行环境: PASSIVE_LEVEL
 //
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID
 SpEngineUnprotectRegistryKey(
-    _In_ PWKD_ACCESS_CONTROL_ENGINE Engine,
     _In_ PCWSTR KeyPath
     );
 

@@ -10,7 +10,7 @@
 #include "../Notification/MessageSync.h"
 #include "../AnalysisEngine/IocEngine.h"
 #include "../AnalysisEngine/AnalysisEngine.h"
-#include "../Common/Exempts/Exempts.h"
+#include "../Include/Exempts.h"
 #include "../AnalysisEngine/IocSyscall.h"
 
 /**************************************************/
@@ -777,11 +777,11 @@ Arguments:
     targetWkdProcess = PsLookupWkdProcessByProcessId(ProcessId);
     if (!sourceWkdProcess) goto Cleanup;
 
-    /* 2026-08-10 恢复：Common\Exempts 重新引入，受信跳过逻辑复原 */
+    /* 2026-08-10 恢复：Exempts 重新引入，受信跳过逻辑复原 */
     //
     // 白名单检查：跳过系统进程和 EDR 自身
     //
-    if (CoEvaluateProcessExemption(targetWkdProcess, NULL) == ExemptVerdict_Trusted) {
+    if (CoExemptProcessEvaluation(targetWkdProcess, NULL) == ExemptVerdict_Trusted) {
         goto Cleanup;
     }
 

@@ -304,7 +304,7 @@ Return Value:
         AbdpResolveExports();
     }
 
-    /* 注册镜像回调（模块自包含，不依赖 CbInitializeImageNotify） */
+    /* 注册镜像回调（模块自包含，不依赖 CbInitializeImageNotification） */
     status = PsSetLoadImageNotifyRoutine(AbdpImageNotifyCallback);
     if (!NT_SUCCESS(status)) {
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
@@ -376,16 +376,14 @@ Return Value:
     PsRemoveLoadImageNotifyRoutine(AbdpImageNotifyCallback);
 
     /* 释放全部进程条目（SHUTTING_DOWN 后 AbdIsActive()=FALSE，扫描不再取新引用） */
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&g_AbdState.ProcessLock);
+    WkdAcquirePushLockExclusive(&g_AbdState.ProcessLock);
     while (!IsListEmpty(&g_AbdState.ProcessList)) {
         PLIST_ENTRY entry = RemoveHeadList(&g_AbdState.ProcessList);
         PABD_PROCESS_ENTRY proc = CONTAINING_RECORD(entry, ABD_PROCESS_ENTRY, ListEntry);
         ExFreePoolWithTag(proc, ABD_POOL_TAG_PROC);
     }
     g_AbdState.ProcessCount = 0;
-    ExReleasePushLockExclusive(&g_AbdState.ProcessLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&g_AbdState.ProcessLock);
 
     AbdpFreeBaseline();
 
@@ -786,8 +784,7 @@ Return Value:
     ULONG scanCount = 0;
     PLIST_ENTRY listEntry;
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&g_AbdState.ProcessLock);
+    WkdAcquirePushLockShared(&g_AbdState.ProcessLock);
 
     for (listEntry = g_AbdState.ProcessList.Flink;
          listEntry != &g_AbdState.ProcessList && scanCount < ABD_MAX_TRACKED_PROCESSES;
@@ -799,8 +796,7 @@ Return Value:
         scanList[scanCount++] = entry;
     }
 
-    ExReleasePushLockShared(&g_AbdState.ProcessLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&g_AbdState.ProcessLock);
 
     for (ULONG i = 0; i < scanCount; i++) {
         ABD_DETECTION det;
@@ -863,8 +859,7 @@ AbdpFindProcess(
     PLIST_ENTRY listEntry;
     ULONG walkCount = 0;
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&g_AbdState.ProcessLock);
+    WkdAcquirePushLockShared(&g_AbdState.ProcessLock);
 
     for (listEntry = g_AbdState.ProcessList.Flink;
          listEntry != &g_AbdState.ProcessList && walkCount < ABD_MAX_TRACKED_PROCESSES;
@@ -878,8 +873,7 @@ AbdpFindProcess(
         }
     }
 
-    ExReleasePushLockShared(&g_AbdState.ProcessLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockShared(&g_AbdState.ProcessLock);
 
     return entry;
 }
@@ -903,8 +897,7 @@ AbdpTrackProcess(
                                    sizeof(ABD_PROCESS_ENTRY), ABD_POOL_TAG_PROC);
     }
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&g_AbdState.ProcessLock);
+    WkdAcquirePushLockExclusive(&g_AbdState.ProcessLock);
 
     for (listEntry = g_AbdState.ProcessList.Flink;
          listEntry != &g_AbdState.ProcessList && walkCount < ABD_MAX_TRACKED_PROCESSES;
@@ -938,8 +931,7 @@ AbdpTrackProcess(
         newEntry = NULL;
     }
 
-    ExReleasePushLockExclusive(&g_AbdState.ProcessLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&g_AbdState.ProcessLock);
 
     if (newEntry != NULL) {
         ExFreePoolWithTag(newEntry, ABD_POOL_TAG_PROC);
@@ -964,8 +956,7 @@ AbdpRemoveProcess(
 
     if (!AbdIsActive()) return;
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&g_AbdState.ProcessLock);
+    WkdAcquirePushLockExclusive(&g_AbdState.ProcessLock);
 
     for (listEntry = g_AbdState.ProcessList.Flink;
          listEntry != &g_AbdState.ProcessList && walkCount < ABD_MAX_TRACKED_PROCESSES;
@@ -980,8 +971,7 @@ AbdpRemoveProcess(
         }
     }
 
-    ExReleasePushLockExclusive(&g_AbdState.ProcessLock);
-    KeLeaveCriticalRegion();
+    WkdReleasePushLockExclusive(&g_AbdState.ProcessLock);
 
     if (entry != NULL) {
         /* 释放链表持有；若有扫描正持有引用，则等其 AbdpReleaseProcess 归零再释放 */

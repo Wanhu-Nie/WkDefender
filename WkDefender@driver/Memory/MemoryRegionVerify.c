@@ -30,6 +30,34 @@
 #include "../Memory/MemoryRegionVerify.h"
 #include "../Process/ProcessMonitor.h"
 
+/* 2026-09-23 修复：alloc_text pragma 要求函数先声明——Mvp* 四函数原仅
+ * static 定义（.h 公共 API 区未暴露），补前向声明（签名与定义一致）。 */
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID
+MvpPeriodicVerify(
+    _Inout_opt_ PVOID Context
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID
+MvpVerifyProcess(
+    _Inout_ PWKD_PROCESS WkdProcess
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID
+MvpReconcileWithVad(
+    _Inout_ PWKD_PROCESS WkdProcess,
+    _Inout_ PWKD_MEMORY_REGION_CONTEXT Ctx
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID
+MvpRemoveStaleRegions(
+    _Inout_ PWKD_PROCESS WkdProcess,
+    _Inout_ PWKD_MEMORY_REGION_CONTEXT Ctx
+    );
+
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(PAGE, MvpInitialize)
 #pragma alloc_text(PAGE, MvpShutdown)
@@ -473,11 +501,12 @@ MvpShutdown(
         return;
     }
 
-    /* 阻止新回调获取激活 → 排空定时器线程（WkdTimerStop(TRUE) 等待进行中
-     * 回调完成）→ 结束 rundown。回调已全部退出，运行期无并发访问 g_MemVerify */
-    ExBeginRundownProtection(&g_MemVerify.Rundown);
+    /* 阻止新回调获取激活（ExRundownCompleted：count 置 -1，新 Acquire 失败）→ 排空
+     * 定时器线程（WkdTimerStop(TRUE) 等待进行中回调完成）→ 重置 rundown。回调已全部
+     * 退出，运行期无并发访问 g_MemVerify */
+    ExRundownCompleted(&g_MemVerify.Rundown);                     /* 2026-09-23 修复：WDK 无 ExBeginRundownProtection，对应语义 = 完成 rundown 阻止新激活 */
     WkdTimerDestroy(&g_MemVerify.Timer);
-    ExEndRundownProtection(&g_MemVerify.Rundown);
+    ExReInitializeRundownProtection(&g_MemVerify.Rundown);        /* 2026-09-23 修复：WDK 无 ExEndRundownProtection，对应语义 = 重新初始化允许再激活 */
 
     g_MemVerify.Initialized = FALSE;
 

@@ -518,7 +518,7 @@ WkdMemRegionHandleCrossProcessWrite(
         readSize = (ULONG)min(Size, (ULONG64)WKD_MEM_MAX_REGION_ENTROPY_READ);
         /* __try { */
             ProbeForRead(SourceBuffer, readSize, 1);
-            entropy = WkdCalculateEntropy(SourceBuffer, readSize);
+            entropy = CoCalculateEntropy(SourceBuffer, readSize, 256);
         /* }
         __except (EXCEPTION_EXECUTE_HANDLER) {
             entropy = 0;

@@ -59,6 +59,14 @@
 #pragma warning(pop)
 #include "MemoryScanner.h"
 
+/* 【WkD 迁移说明】(2026-09-11/09-23) 三个 _DETECTION_EVENT 事件结构体的
+ * 完整定义位于 MemoryMonitor.c（KERNEL-MODE COMPATIBILITY 区内联区）——
+ * SS 原 Shared/MemoryTypes.h 删除后使用点仅在本编译单元；
+ * 此处保留前向 typedef 使本头函数声明（指针形参）类型可见。 */
+typedef struct _SHELLCODE_DETECTION_EVENT *PSHELLCODE_DETECTION_EVENT;
+typedef struct _INJECTION_DETECTION_EVENT *PINJECTION_DETECTION_EVENT;
+typedef struct _HOLLOWING_DETECTION_EVENT *PHOLLOWING_DETECTION_EVENT;
+
 // ============================================================================
 // 内联类型区（【WkD 迁移说明】(2026-09-11)）
 // 源文件（SS MemoryMonitor.h）此处原为：
@@ -697,17 +705,7 @@ MmMonitorDetectHollowing(
     _Out_opt_ PHOLLOWING_DETECTION_EVENT Event
     );
 
-/**
- * @brief Calculate entropy of memory region.
- * @param Buffer Memory buffer.
- * @param Size Buffer size.
- * @return Entropy value * 1000 (0-8000).
- */
-UINT32
-MmMonitorCalculateEntropy(
-    _In_reads_bytes_(Size) PVOID Buffer,
-    _In_ SIZE_T Size
-    );
+// 熵计算已收敛至 Common\Utils.c（CoCalculateEntropy 统一核心），2026-09。
 
 // ============================================================================
 // VAD TRACKING

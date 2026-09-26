@@ -46,7 +46,7 @@
 #ifndef WKDEFENDER_ETW_PROVIDER_H
 #define WKDEFENDER_ETW_PROVIDER_H
 
-#include "../../framework.h"
+#include "../framework.h"   /* 2026-09-22 修复：原 ../../framework.h 指到 WkDefender 上级（不存在） */
 #include "../Notification/NotificationManager.h"
 
 //
